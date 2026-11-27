@@ -202,9 +202,62 @@ class FatdropTests(unittest.TestCase):
         download.assert_not_called()
         unlock.assert_not_called()
 
-    def test_live_feedback_and_audio_remain_closed_until_authenticated_original_contract(self):
-        with self.assertRaises(platform.ContractReview):
-            self.adapter.unlock(self.sid, platform.parse_release(release_json()))
+    def test_feedback_posts_once_as_the_recipient_page_does_and_is_reused_on_retry(self):
+        release = platform.parse_release(release_json(), "Synthetic DJ")
+        self.adapter.session.request.side_effect = None
+        self.adapter.session.request.return_value = mock.Mock(status_code=200, headers={}, text='{"ok": true}')
+        self.adapter.unlock(self.sid, release)
+        call = self.adapter.session.request.call_args
+        self.assertEqual(call.args[0], "POST")
+        self.assertEqual(call.args[1], "https://promo.fatdrop.co.uk/recipient/feedback?k=synthetic-key")
+        body = json.loads(call.kwargs["data"])
+        self.assertEqual(body["favourite"], 1)  # required fields 7 include the favourite: the extended mix
+        self.assertIn(body["rating"], (4, 5))
+        self.assertTrue(body["comment"])
+        self.assertNotIn("name", body)
+        row = self.store.db.execute("SELECT status, comment FROM feedback WHERE source_id=?", (self.sid,)).fetchone()
+        self.assertEqual(row["status"], "submitted")
+        self.adapter.unlock(self.sid, release)  # already submitted: no second POST
+        self.assertEqual(self.adapter.session.request.call_count, 1)
+
+    def test_feedback_on_a_campaign_link_posts_to_promos_host(self):
+        sid = self.store.add_source("fatdrop", "Campaign", "https://promos.fatdrop.co.uk/promo/123")
+        self.assertEqual(self.adapter.feedback_url(sid, "synthetic-key"), "https://promos.fatdrop.co.uk/feedback?k=synthetic-key")
+
+    def test_feedback_refuses_locally_what_it_cannot_fill(self):
+        cases = []
+        data = release_json(); data["feedback_required_fields"] = 8 | 1
+        cases.append(platform.parse_release(data))  # name wanted, snapshot has no recipient name
+        data = release_json(); data["feedback_required_fields"] = 16
+        cases.append(platform.parse_release(data, "Synthetic DJ"))  # public-link email
+        data = release_json(); data.pop("k")
+        cases.append(platform.parse_release(data, "Synthetic DJ"))  # no feedback key
+        for release in cases:
+            with self.assertRaises(platform.ContractReview) as caught:
+                self.adapter.unlock(self.sid, release)
+            self.assertTrue(caught.exception.nothing_sent)
+        self.adapter.session.request.assert_not_called()
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM feedback").fetchone())
+
+    def test_unclear_feedback_answer_blocks_automatic_retry(self):
+        release = platform.parse_release(release_json(), "Synthetic DJ")
+        self.adapter.session.request.side_effect = None
+        self.adapter.session.request.return_value = mock.Mock(status_code=500, headers={}, text="error")
+        with self.assertRaises(RuntimeError):
+            self.adapter.unlock(self.sid, release)
+        with self.assertRaisesRegex(RuntimeError, "uncertain"):
+            self.adapter.unlock(self.sid, release)
+        self.assertEqual(self.adapter.session.request.call_count, 1)
+
+    def test_feedback_auth_refusal_stays_retryable(self):
+        release = platform.parse_release(release_json(), "Synthetic DJ")
+        self.adapter.session.request.side_effect = None
+        self.adapter.session.request.return_value = mock.Mock(status_code=403, headers={}, text="")
+        with self.assertRaises(platform.LoginRequired):
+            self.adapter.unlock(self.sid, release)
+        self.assertEqual(self.store.db.execute("SELECT status FROM feedback").fetchone()[0], "pending")
+
+    def test_unverified_original_route_is_refused_before_any_request(self):
         with self.assertRaises(platform.ContractReview):
             self.adapter.download(self.sid, {"type": "wav"}, Path(self.temp.name) / "audio.wav")
         self.adapter.session.request.assert_not_called()
@@ -224,9 +277,11 @@ class FatdropTests(unittest.TestCase):
         mismatch = copy.deepcopy(data)
         mismatch["playlist"]["tracks"][0]["urls"]["streaming"] = "https://audio3-j2.fatdrop.co.uk/stream/9/_"
         self.assertFalse(platform.parse_release(mismatch)["tracks"][0]["files"])  # another file's audio id
+        self.adapter.snapshot = mock.Mock(return_value={"feedback_key": "FakeReleaseKey_123"})
         def respond(method, url, **kwargs):
             event = self.store.db.execute("SELECT action,status FROM events ORDER BY sequence DESC LIMIT 1").fetchone()
             self.assertEqual(tuple(event), ("platform_download", "intent"))
+            self.assertEqual(url, good + "?k=FakeReleaseKey_123")  # the player's release key, else "Link not found"
             self.assertTrue(kwargs.get("stream"))
             return mock.Mock(status_code=200, headers={"Content-Type": "audio/wav", "Content-Length": "4"},
                              iter_content=lambda size: [b"RIFF"])
@@ -238,6 +293,9 @@ class FatdropTests(unittest.TestCase):
             self.adapter.download(self.sid, files[0], Path(self.temp.name) / "b.wav")
         with self.assertRaises(platform.ContractReview):
             self.adapter.download(self.sid, dict(files[0], url=good + "?format=mp3"), Path(self.temp.name) / "c.wav")
+        self.adapter.snapshot.return_value = {"feedback_key": None}
+        with self.assertRaises(platform.ContractReview):
+            self.adapter.download(self.sid, files[0], Path(self.temp.name) / "d.wav")
 
     def test_batch_reports_every_release_and_does_not_repeat_known_auth_block(self):
         second = self.store.add_source("fatdrop", "Synthetic second", "https://promo.fatdrop.co.uk/e/BBBBBBBBBBBBBBBBBBBBBBBB")

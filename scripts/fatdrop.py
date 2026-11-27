@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import random
 from pathlib import Path
 import re
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -15,10 +16,10 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
-from promo_automation import ACCOUNT, Store, atomic_text
-from promo_cloud import protect_json, read_protected_json
+from promo_automation import ACCOUNT, Store, atomic_text, now
+from promo_cloud import FEEDBACK_CLOSERS, FEEDBACK_OPENERS, RATING_RANGE, protect_json, read_protected_json
 from promo_mail import discover, newest_offer_age
-from promo_pipeline import LibraryIndex, collect_release, seconds, write_stream
+from promo_pipeline import LibraryIndex, collect_release, seconds, version_kind, write_stream
 
 BASE = "https://promos.fatdrop.co.uk/"
 API = "https://api.fatdrop.co.uk/api/v1/recipient/"
@@ -27,6 +28,8 @@ FORMATS = frozenset({"wav", "aif", "aiff", "flac", "mp3"})
 # Signed-in recipient JSON names the uploaded original on a numbered audio host, observed 2026-10-24 as
 # audio3-a1.fatdrop.co.uk/download/<track_id>/<uploaded file name>.wav. download_pref is the same path without
 # the extension and lets the server pick a container, so it is never used.
+# feedback_required_fields bits, from the recipient frontend's required-fields module (fatdrop-7.102.0).
+RATING, COMMENT, FAVOURITE, NAME, PUBLIC_LINK_EMAIL, PUBLIC_LINK_NAME = 1, 2, 4, 8, 16, 32
 AUDIO_HOST = re.compile(r"audio\d{0,3}-[a-z]\d{0,3}\.fatdrop\.co\.uk")
 BLOCKED_ROUTE = re.compile(r"confirm|verify|subscrib|consent|register|preferences|change[_-]?email|logout|delete|remove", re.I)
 
@@ -124,7 +127,7 @@ def _safe_download_url(url):
             and "download" in p.path.casefold() and not p.fragment and "format=" not in p.query.casefold())
 
 
-def parse_release(data):
+def parse_release(data, recipient_name=None):
     """Normalize only explicitly offered original files, never streaming or a format preference.
 
     FATdrop's download_pref URL can manufacture another container on demand. Until
@@ -190,7 +193,7 @@ def parse_release(data):
     return {"title": campaign.get("name") or (str(album.get("artist") or "") + " - " + str(album.get("title") or "")).strip(" -"),
             "remote_id": rid, "label": label, "catalogue": album.get("catalogue_number"),
             "gated": fields != 0 and not bool(access.get("has_left_feedback")), "feedback_required_fields": fields,
-            "feedback_key": data.get("k"), "tracks": tracks, "availability": "metadata_inspected",
+            "feedback_key": data.get("k"), "recipient_name": recipient_name, "tracks": tracks, "availability": "metadata_inspected",
             "review_tracks": review, "original_contract_live_verified": False}
 
 
@@ -306,6 +309,7 @@ class Fatdrop:
         path = self.store.root / ("fatdrop-" + source_id + ".dpapi")
         if path.exists() and not refresh:
             return read_protected_json(path)
+        recipient_name = None
         self.store.event(source_id, "view", "intent", platform="fatdrop", platform_effect="recipient page may record opening")
         self.store.sync_logs()
         if identity[0] == "campaign":
@@ -322,13 +326,16 @@ class Fatdrop:
                 if response.status_code != 200:
                     raise RuntimeError(f"FATdrop recipient page HTTP {response.status_code}")
                 address, data = inspect_page(response.text)
+                recipient_name = next((c["payload"].get("name") for c in bootstrap_commits(response.text)
+                                       if isinstance(c, dict) and c.get("type") == "recipient/boot"
+                                       and isinstance(c.get("payload"), dict)), None)
                 if address != ACCOUNT:
                     raise LoginRequired("FATdrop recipient page has no verified configured-mailbox identity")
                 if data is None:
                     raise ContractReview("FATdrop recipient page did not provide its campaign bootstrap inventory")
             finally:
                 response.close()
-        release = parse_release(data)
+        release = parse_release(data, recipient_name if identity[0] == "email" else None)
         protect_json(path, release)
         self.store.event(source_id, "view", "inspected", platform="fatdrop", campaign=release["remote_id"],
                          tracks=len(release["tracks"]), review_tracks=len(release["review_tracks"]),
@@ -342,19 +349,98 @@ class Fatdrop:
     def extension(file):
         return "." + file["type"]
 
+    def choose_feedback(self, source_id, release):
+        """Persist rating and wording before any submission so a retry reuses exactly the same text."""
+        row = self.store.db.execute("SELECT * FROM feedback WHERE source_id=?", (source_id,)).fetchone()
+        if row:
+            return row
+        rng = random.Random(source_id + "|" + (release["title"] or ""))
+        comment = rng.choice(FEEDBACK_OPENERS) + ", " + rng.choice(FEEDBACK_CLOSERS)
+        self.store.db.execute("INSERT INTO feedback VALUES(?,?,?,?,?,?,NULL)",
+                              (source_id, rng.randint(*RATING_RANGE), comment, 0, "pending", now()))
+        self.store.db.commit()
+        return self.store.db.execute("SELECT * FROM feedback WHERE source_id=?", (source_id,)).fetchone()
+
+    def feedback_url(self, source_id, key):
+        """The frontend posts to /feedback on promos., and to /recipient/feedback on the mailed promo. host."""
+        link = recipient_link(self.store.source_url(source_id))
+        if link is None or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,512}", key):
+            return None
+        base = "https://promo.fatdrop.co.uk/recipient/feedback" if link[0] == "email" else BASE + "feedback"
+        return base + "?" + urlencode({"k": key})
+
     def unlock(self, source_id, release):
-        # This is intentionally closed until a live authenticated recipient sample
-        # confirms the exact reaction response and original-source contract.
-        raise ContractReview("FATdrop feedback is disabled pending authenticated live contract verification")
+        """Leave the required feedback once, as the recipient page does: a JSON POST of comment, rating and favourite.
+
+        Generic thanks and 4 stars out of 5, never a negative reaction. Fields this adapter cannot fill (public-link
+        name or email, a name when the account has none) are refused before any request.
+        """
+        fields = release.get("feedback_required_fields") or 0
+        url = self.feedback_url(source_id, release.get("feedback_key"))
+        problem = None
+        if fields & (PUBLIC_LINK_EMAIL | PUBLIC_LINK_NAME) or fields >= 64:
+            problem = "FATdrop asks for feedback fields this adapter does not fill"
+        elif fields & NAME and not release.get("recipient_name"):
+            problem = "FATdrop wants a recipient name that this release snapshot does not confirm"
+        elif url is None:
+            problem = "FATdrop feedback key or recipient link is missing"
+        if problem:
+            error = ContractReview(problem)
+            error.nothing_sent = True  # refused locally; the pipeline may release this attempt's claims
+            raise error
+        row = self.choose_feedback(source_id, release)
+        if row["status"] == "submitted":
+            return
+        if row["status"] != "pending":
+            raise RuntimeError("Previous FATdrop feedback has an uncertain outcome; inspect before retrying")
+        favourite = next((t for t in release["tracks"] if version_kind(t["name"]) == "extended"), release["tracks"][0])
+        stars = max(1, min(5, round(row["rating"] / 2)))  # stored on the 10 scale, FATdrop takes whole stars of 5
+        body = {"comment": row["comment"], "favourite": int(favourite["track_id"]) if fields & FAVOURITE else None,
+                "rating": stars}
+        self.store.db.execute("UPDATE feedback SET status='submitting' WHERE source_id=?", (source_id,))
+        self.store.db.commit()
+        self.store.event(source_id, "feedback", "intent", platform="fatdrop", rating=stars, scale="5 stars",
+                         comment=row["comment"], favourite=favourite["name"] if fields & FAVOURITE else None,
+                         platform_effect="unlocks downloads, visible to the label")
+        self.store.sync_logs()
+        try:
+            response = self.request("POST", url, data=json.dumps(body),
+                                    headers={"Accept": "application/json", "Content-Type": "application/json"})
+        except Exception as error:
+            self.store.event(source_id, "feedback", "uncertain", error=str(error)[:150])
+            raise
+        try:
+            status, text = response.status_code, response.text
+        finally:
+            response.close()
+        if status in (401, 403):
+            # Refused for authentication, so nothing was recorded; the next run may retry after login renewal.
+            self.store.db.execute("UPDATE feedback SET status='pending' WHERE source_id=?", (source_id,))
+            self.store.db.commit()
+            self.store.event(source_id, "feedback", "refused", http=status)
+            raise LoginRequired("FATdrop feedback requires renewed authentication")
+        if status != 200:
+            self.store.event(source_id, "feedback", "uncertain", http=status, answer=re.sub(r"\s+", " ", text)[:120])
+            raise RuntimeError(f"FATdrop feedback answered HTTP {status}; inspect before retrying")
+        self.store.db.execute("UPDATE feedback SET status='submitted',submitted_at=? WHERE source_id=?", (now(), source_id))
+        self.store.db.commit()
+        self.store.event(source_id, "feedback", "submitted", platform="fatdrop", answer=re.sub(r"\s+", " ", text)[:120])
+        self.store.sync_logs()
 
     def download(self, source_id, file, destination):
         # Only the uploaded original route qualifies; a preference-generated container is never a quality upgrade.
         if not file.get("url") or not original_url(file["url"], file.get("id", "")):
             raise ContractReview("FATdrop original endpoint is not verified for this track")
+        # 2026-11-27 live: FATdrop's own player appends the release key, k=<release "k">, to every download URL;
+        # without it the audio host answers 200 with a "Link not found" page.
+        key = str(self.snapshot(source_id).get("feedback_key") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,200}", key):
+            raise ContractReview("FATdrop release key for the download is missing or changed shape")
         self.store.event(source_id, "platform_download", "intent", platform="fatdrop", track_id=file["id"],
                          platform_effect="original download is recorded for the sender")
         self.store.sync_logs()
-        response = self.request("GET", file["url"], download=True, stream=True, timeout=900)
+        response = self.request("GET", file["url"] + "?" + urlencode({"k": key}), download=True, stream=True,
+                                timeout=900)
         try:
             if response.status_code in (401, 403):
                 raise LoginRequired("FATdrop original download requires renewed authentication")

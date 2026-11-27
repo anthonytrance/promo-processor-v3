@@ -4,6 +4,7 @@ from pathlib import Path
 
 from audio_length import container
 from promo_pipeline import true_extension
+from promo_outcomes import ReleaseUnavailable
 from promochoons import parse_campaign, promochoons_url
 
 PAGE = """<html><head><title>Activa - Velorum [VII]</title></head><body>
@@ -61,6 +62,12 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual((second["artist"], second["title"]), ("Dan Cooper & Rene Ablaze", "I'm Floating (Extended Mix)"))
         self.assertEqual(second["name"], "Dan Cooper & Rene Ablaze - I'm Floating (Extended Mix)")
         self.assertEqual(first["artist"], "Inoblivion x Brendan Bartels-Voidstalker (Extended Mix )")  # left for research
+
+    def test_expired_campaign_is_unavailable_not_schema_change(self):
+        with self.assertRaises(ReleaseUnavailable):
+            parse_campaign("<html><body>Sorry, this campaign has expired.</body></html>", URL)
+        with self.assertRaisesRegex(RuntimeError, "schema changed"):
+            parse_campaign("<html><body>Nothing here</body></html>", URL)
 
     def test_only_promochoons_https(self):
         self.assertTrue(promochoons_url(URL))

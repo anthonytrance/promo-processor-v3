@@ -5,6 +5,7 @@ Download routes come from the rendered controls, never the preview player. Recip
 """
 import argparse
 import json
+import random
 import re
 from urllib.parse import urljoin, urlsplit
 
@@ -12,10 +13,10 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests
 from promo_outcomes import ReleaseUnavailable
 
-from promo_automation import Store
-from promo_cloud import protect_json, read_protected_json
+from promo_automation import Store, now
+from promo_cloud import FEEDBACK_CLOSERS, FEEDBACK_OPENERS, RATING_RANGE, protect_json, read_protected_json
 from promo_mail import discover, newest_offer_age
-from promo_pipeline import LibraryIndex, collect_release, write_stream
+from promo_pipeline import LibraryIndex, collect_release, version_kind, write_stream
 
 
 def parse_release(html, source_url):
@@ -52,10 +53,24 @@ def parse_release(html, source_url):
                        "track_id": track_id, "files": files})
     if not tracks:
         raise RuntimeError("Ampsuite page has no structured tracks")
-    # The inspected page exposes real download controls independently of its optional rating form.
-    # Do not submit unsolicited feedback merely because a feedback form is present.
+    # Some labels show download controls next to an optional form; never send feedback for those. Others hide
+    # every download until feedback is left and say so on the page. Only that explicit gate is unlocked.
+    form = soup.select_one("form#feedback_form")
+    text = soup.get_text(" ", strip=True).lower()
+    gated = (form is not None and not any(t["files"] for t in tracks)
+             and "once feedback has been left you will be able to download" in text)
+    if gated:
+        options = {o.get("value") for o in form.select("select[name=fave_track] option")}
+        names = {i.get("name") for i in form.select("input, select, textarea")}
+        if not {"leave_feedback", "support", "rating", "fave_track", "comments"} <= names:
+            raise RuntimeError("Ampsuite feedback form changed; inspect before submitting")
+        for track in tracks:
+            if track["track_id"] not in options:
+                raise RuntimeError("Ampsuite feedback form does not list every track")
+            # Formats are only shown after feedback; download() reads the real control then (WAV before MP3).
+            track["files"] = [{"id": track["track_id"] + ":after-feedback", "type": "wav", "after_feedback": True}]
     return {"title": artist.get_text(" ", strip=True) + " - " + title.get_text(" ", strip=True),
-            "label": label, "gated": False, "tracks": tracks}
+            "label": label, "gated": gated, "tracks": tracks}
 
 
 class Ampsuite:
@@ -101,10 +116,70 @@ class Ampsuite:
     def extension(file):
         return "." + file["type"]
 
+    def choose_feedback(self, source_id, release):
+        """Persist rating and wording before any submission so a retry reuses exactly the same text."""
+        row = self.store.db.execute("SELECT * FROM feedback WHERE source_id=?", (source_id,)).fetchone()
+        if row:
+            return row
+        rng = random.Random(source_id + "|" + (release["title"] or ""))
+        comment = rng.choice(FEEDBACK_OPENERS) + ", " + rng.choice(FEEDBACK_CLOSERS)
+        self.store.db.execute("INSERT INTO feedback VALUES(?,?,?,?,?,?,NULL)",
+                              (source_id, rng.randint(*RATING_RANGE), comment, 0, "pending", now()))
+        self.store.db.commit()
+        return self.store.db.execute("SELECT * FROM feedback WHERE source_id=?", (source_id,)).fetchone()
+
     def unlock(self, source_id, release):
-        raise RuntimeError("Ampsuite feedback gate has not been verified for this page; inspect before submitting")
+        """Post the page's own feedback form once: feedback yes, support no, rating, favourite track, comment."""
+        row = self.choose_feedback(source_id, release)
+        if row["status"] == "submitted":
+            return
+        if row["status"] != "pending":
+            raise RuntimeError("Previous Ampsuite feedback has an uncertain outcome; inspect before retrying")
+        favourite = next((t for t in release["tracks"] if version_kind(t["name"]) == "extended"), release["tracks"][0])
+        form = {"leave_feedback": "1", "support": "1" if row["supporting"] else "0", "rating": str(row["rating"]),
+                "fave_track": favourite["track_id"], "comments": row["comment"], "submit_feedback": ""}
+        self.store.db.execute("UPDATE feedback SET status='submitting' WHERE source_id=?", (source_id,))
+        self.store.db.commit()
+        self.store.event(source_id, "feedback", "intent", platform="ampsuite", rating=row["rating"], scale="10",
+                         supporting=bool(row["supporting"]), comment=row["comment"], favourite=favourite["name"],
+                         platform_effect="unlocks downloads, visible to the label")
+        self.store.sync_logs()
+        url = self.store.source_url(source_id)
+        self.calls += 1
+        try:
+            response = self.session.post(url, data=form, timeout=60, allow_redirects=False, headers={"Referer": url})
+        except Exception as error:
+            self.store.event(source_id, "feedback", "uncertain", error=type(error).__name__)
+            raise RuntimeError("Ampsuite feedback request failed: " + type(error).__name__) from None
+        try:
+            status = response.status_code
+        finally:
+            response.close()
+        if status not in (200, 302, 303):
+            self.store.event(source_id, "feedback", "uncertain", http=status)
+            raise RuntimeError(f"Ampsuite feedback answered HTTP {status}; inspect before retrying")
+        # Proof is the page itself: after feedback it must show the download controls.
+        after = self.snapshot(source_id, refresh=True)
+        if after["gated"] or not any(f.get("url") for t in after["tracks"] for f in t["files"]):
+            self.store.event(source_id, "feedback", "uncertain", http=status, note="page still shows no downloads")
+            raise RuntimeError("Ampsuite still shows no downloads after feedback; inspect before retrying")
+        self.store.db.execute("UPDATE feedback SET status='submitted',submitted_at=? WHERE source_id=?", (now(), source_id))
+        self.store.db.commit()
+        self.store.event(source_id, "feedback", "submitted", platform="ampsuite", http=status)
+        self.store.sync_logs()
 
     def download(self, source_id, file, destination):
+        if file.get("after_feedback"):
+            # The real controls appear once feedback is left; take this track's WAV, else its MP3.
+            track_id = file["id"].split(":", 1)[0]
+            current = self.snapshot(source_id)
+            if current["gated"]:
+                current = self.snapshot(source_id, refresh=True)
+            offered = next((t["files"] for t in current["tracks"] if t["track_id"] == track_id), [])
+            offered = [f for f in offered if f.get("url")]
+            if not offered:
+                raise RuntimeError("Ampsuite offers no download for this track after feedback")
+            file = next((f for f in offered if f["type"] == "wav"), offered[0])
         url = file["url"]
         self.calls += 1
         try:

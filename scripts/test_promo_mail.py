@@ -29,6 +29,27 @@ class UnknownSourceTests(unittest.TestCase):
         for url in ("https://ctrlpromo.com/", "https://ctrlpromo.com/login", "https://ctrlpromo.com/promos"):
             self.assertIsNone(mail.route(url))
 
+    def test_soundcloud_profile_footer_is_not_a_source_but_tracks_are(self):
+        self.assertIsNone(mail.route("https://soundcloud.com/labelname"))
+        self.assertEqual(mail.route("https://soundcloud.com/artist/track/s-fakeSecret"), "soundcloud")
+        self.assertEqual(mail.route("https://on.soundcloud.com/fakeShort"), "soundcloud")
+
+    def test_short_link_is_resolved_from_its_redirect_header_without_opening_the_target(self):
+        answer = SimpleNamespace(status_code=301, headers={"location": "https://soundcloud.com/artist/promo/s-fakeSecret?si=x"})
+        cache = {}
+        with mock.patch.object(mail.requests, "head", return_value=answer) as head:
+            links = mail.expand_short_links({"https://bit.ly/fake-promo", "https://soundcloud.com/artist"}, cache)
+            mail.expand_short_links({"https://bit.ly/fake-promo"}, cache)
+        head.assert_called_once()
+        self.assertEqual(head.call_args.kwargs["allow_redirects"], False)
+        self.assertIn("https://soundcloud.com/artist/promo/s-fakeSecret?si=x", links)
+        self.assertNotIn("https://bit.ly/fake-promo", links)
+        with mock.patch.object(mail.requests, "head", return_value=SimpleNamespace(status_code=404, headers={})):
+            self.assertEqual(mail.expand_short_links({"https://bit.ly/gone"}), {"https://bit.ly/gone"})
+        with mock.patch.object(mail.requests, "head") as head:
+            self.assertEqual(mail.expand_short_links({"https://label.invalid/x"}), {"https://label.invalid/x"})
+        head.assert_not_called()
+
     def test_known_platform_changed_recipient_path_is_reported(self):
         report = mail.unrecognised(["https://inflyteapp.com/new-recipient/12"], "New promo", "")
         self.assertEqual(report["known_platform_unrouted"], ["inflyteapp.com"])

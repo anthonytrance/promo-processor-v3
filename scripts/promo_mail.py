@@ -1,4 +1,7 @@
-"""Read-only mailbox source discovery. Stores access links with DPAPI; never follows links or marks mail read."""
+"""Read-only mailbox source discovery. Stores access links with DPAPI; never opens a promo link or marks mail read.
+
+The one request it makes is to a public link shortener, reading its redirect header without following it, so a promo
+behind bit.ly is found while its destination stays unopened."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
+from curl_cffi import requests
 
 from promo_adapters import ADAPTERS
 from promo_automation import ACCOUNT, Store, email_skill
@@ -33,6 +37,7 @@ DOMAINS = {
     "constant-contact": ("files.constantcontact.com",), "soundcloud": ("soundcloud.com",),
     "google-drive": ("drive.google.com",), "onedrive": ("1drv.ms", "onedrive.live.com"),
     "pcloud": ("pcloud.link", "pcloud.com"), "wetransfer": ("we.tl", "wetransfer.com"),
+    "rsnt": ("rsnt.fi",),
     "label-portal": ("promo.progressivevibesmusic.com", "promo.nyxcreativestudio.com",
                      "promo.blackhandmusic.net", "music.biginstrumental.com", "promote-it.cc"),
 }
@@ -54,6 +59,42 @@ NOISE_HOSTS = ("list-manage.com", "mailchi.mp", "mailchimp.com", "mailchimpapp.c
                "spotify.com", "linktr.ee", "google.com", "apple.com", "disco-tracking.net", "resend-clicks-a.com",
                "links.send.needlepool.net", "trckln.com", "ffm.to", "found.ee", "amazon.com", "deezer.com", "distrokid.com",
                "vk.com", "1001tracklists.com")
+# Public link shorteners. 2026-11-26: a private SoundCloud promo behind bit.ly sat in "links needing investigation".
+SHORTENERS = ("bit.ly", "bitly.com", "tinyurl.com", "t.ly", "is.gd", "cutt.ly", "rebrand.ly", "shorturl.at", "s.disco.ac")
+
+
+def resolve_short_link(url, cache=None):
+    """The address a shortener redirects to, read from its Location header; the destination itself is never opened.
+
+    Up to three shortener hops; None when the answer is not a redirect to an https address."""
+    cache = {} if cache is None else cache
+    if url in cache:
+        return cache[url]
+    target, current = None, url
+    for _ in range(3):
+        if not _within(host_of(current), SHORTENERS) or urlsplit(current).scheme != "https":
+            break
+        try:
+            response = requests.head(current, allow_redirects=False, timeout=20, impersonate="chrome")
+        except Exception:
+            break
+        location = response.headers.get("location") or ""
+        if response.status_code not in (301, 302, 303, 307, 308) or not location.startswith("https://"):
+            break
+        current = target = clean_link(location)
+    cache[url] = target if target and not _within(host_of(target), SHORTENERS) else None
+    return cache[url]
+
+
+def expand_short_links(links, cache=None):
+    """Mail links with each resolvable shortener replaced by its target; an unresolved one stays to be reported."""
+    expanded = set()
+    for url in links:
+        target = resolve_short_link(url, cache) if _within(host_of(url), SHORTENERS) else None
+        expanded.add(target or url)
+    return expanded
+
+
 PROMO_SUBJECT = re.compile(r"promo|premiere|exclusive|out now|remix|\bEP\b|single|release|support", re.I)
 
 
@@ -118,9 +159,14 @@ def route(url):
             return None
         if platform == "needlepool" and path != "/.netlify/functions/auth-magic":
             return None
+        if platform == "rsnt" and not re.fullmatch(r"/promos/access/\d+/\d+/[0-9a-f]{32,128}/?", path):
+            return None
         if platform == "ctrl-promo" and not path.startswith("/view-promo/"):
             return None
         if platform == "promopush" and not parsed.query:
+            return None
+        if platform == "soundcloud" and host != "on.soundcloud.com" and len([p for p in parsed.path.split("/") if p]) < 2:
+            # A bare profile link is a mail footer, not a track or playlist.
             return None
         if platform == "dropbox" and host != "db.tt" and not path.startswith(("/s/", "/sh/", "/scl/fi/", "/scl/fo/")):
             return None
@@ -177,6 +223,7 @@ def discover(store, since="30d", platforms=None, folders=("INBOX",), sender_doma
     skill = email_skill()
     client = skill.imap_login(ACCOUNT)
     counts, examined, unadapted, unselected, unknown = Counter(), 0, {}, Counter(), []
+    short_links = {}
     try:
         folders = list(folders)
         junk = junk_folder(skill, client) if include_junk else None
@@ -246,7 +293,7 @@ def discover(store, since="30d", platforms=None, folders=("INBOX",), sender_doma
                     examined += 1
                     subject = skill.decode_str(message.get("Subject", ""))
                     sender = skill.decode_str(message.get("From", ""))
-                    links = links_from_message(message)
+                    links = expand_short_links(links_from_message(message), short_links)
                     # Junk is mostly real spam: only links to a known platform count there, unknown hosts are not reported.
                     report = None if folder == junk else unrecognised(links, subject, sender)
                     if report:
@@ -284,7 +331,7 @@ def discover(store, since="30d", platforms=None, folders=("INBOX",), sender_doma
         client.logout()
     totals = dict(store.db.execute("SELECT platform,COUNT(*) FROM sources GROUP BY platform"))
     return {"messages_scanned": examined, "link_occurrences": dict(counts), "stored_sources": totals,
-            "mail_read_only": True, "platform_requests": 0,
+            "mail_read_only": True, "platform_requests": 0, "short_links_resolved": len(short_links),
             "platforms_without_adapter": {p: {"mails": len(v["mails"]), "subjects": v["subjects"][:5]}
                                           for p, v in sorted(unadapted.items())},
             "implemented_platforms_not_selected": dict(unselected),

@@ -19,6 +19,7 @@ from curl_cffi import requests
 
 from audio_length import HEAD_BYTES, length_from_header
 from promo_automation import Store, now
+from promo_outcomes import ReleaseUnavailable
 from promo_cloud import FEEDBACK_CLOSERS, FEEDBACK_OPENERS, RATING_RANGE, protect_json, read_protected_json
 from promo_mail import discover, newest_offer_age
 from promo_pipeline import LibraryIndex, collect_release, version_group, version_kind, write_stream
@@ -43,6 +44,9 @@ def promo_file(track_id, url):
 
 def parse_campaign(html, page_url):
     soup = BeautifulSoup(html, "html.parser")
+    # 2026-11-27 live: an expired campaign answers HTTP 200 with only "Sorry, this campaign has expired."
+    if not soup.select("#tracklist") and re.search(r"campaign has expired", soup.get_text(" ", strip=True), re.I):
+        raise ReleaseUnavailable("Promochoons says this campaign has expired")
     form = soup.find("form", attrs={"name": "feedback"})
     hidden = {i.get("name"): i.get("value") for i in form.find_all("input")} if form else {}
     header = soup.find("big")

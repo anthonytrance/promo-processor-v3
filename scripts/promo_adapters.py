@@ -11,6 +11,7 @@ ADAPTERS = {
     "promo-cloud": ("promo_cloud", "PromoCloud"),
     "promoly": ("promoly", "Promoly"),
     "ampsuite": ("ampsuite", "Ampsuite"),
+    "rsnt": ("rsnt", "RSNT"),
     "label-engine": ("labelengine", "LabelEngine"),
     "promobox": ("promobox", "PromoBox"),
     "promochoons": ("promochoons", "Promochoons"),

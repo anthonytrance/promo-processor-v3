@@ -157,7 +157,8 @@ def best_file(files):
     return max(files, key=lambda f: (format_rank(f["type"]), f.get("size_kb") or 0))
 
 
-_VERSION_WORDS = re.compile(r"\b(extended|radio|edit|mix|original|version|short\w*|remix|single)\b", re.IGNORECASE)
+# 2026-11-26: Rated Records labels its lengths "Long Mix" and "Short Mix".
+_VERSION_WORDS = re.compile(r"\b(extended|long(?=\s+(?:mix|version)\b)|radio|edit|mix|original|version|short\w*|remix|single)\b", re.IGNORECASE)
 _SHORT_WORDS = re.compile(r"\b(radio|short\w*|edit|single|clean)\b", re.IGNORECASE)
 _DJ_EDIT = re.compile(r"\bdj\s+edit\b", re.IGNORECASE)
 # "(feat. X)" names a guest, not a mix: "Orbit (feat. X)" and "Orbit (feat. X) (Extended Mix)" are one mix.
@@ -222,7 +223,7 @@ def version_kind(name):
     """'extended', 'dj' (DJ Edit without radio), 'short' (radio or edit) or 'full' (original, club, anything else)."""
     mix = " ".join(mix_parts(name)[1])
     # 2026-10-28: Euphonic calls its extended mix 'DJ Version' ('David Broaders - Polylith (DJ Version)').
-    if re.search(r"extend|\bdj\s+version\b", mix, re.IGNORECASE):
+    if re.search(r"extend|\bdj\s+version\b|\blong\s+(?:mix|version)\b", mix, re.IGNORECASE):
         return "extended"
     if _DJ_EDIT.search(mix) and not re.search(r"radio", mix, re.IGNORECASE):
         return "dj"
@@ -1042,7 +1043,7 @@ def _fetch_and_deliver(store, adapter, source_id, release, plan, todo, summary, 
     raw.mkdir(parents=True, exist_ok=True)
     label = release["label"]
     names = {}
-    claimed = []
+    claimed, fresh = [], set()
     for track, key, action in todo:
         label = track.get("label") or release["label"]
         asset_key = "mix:" + key
@@ -1060,6 +1061,7 @@ def _fetch_and_deliver(store, adapter, source_id, release, plan, todo, summary, 
             store.event(source_id, "download", "intent", track=track["name"], file_type=track["best"]["type"],
                         platform_download_status="will be marked downloaded by the platform")
             claimed.append((track, asset_key, raw_name))
+            fresh.add(asset_key)
         else:
             if not store.resume_claim(asset_key):
                 summary["tracks"].append({"track": track["name"], "action": "claim_denied"})
@@ -1069,7 +1071,16 @@ def _fetch_and_deliver(store, adapter, source_id, release, plan, todo, summary, 
         return
     store.sync_logs()
     if release["gated"] and any(store.asset(key)["stage"] == "claimed" for _, key, _ in claimed):
-        adapter.unlock(source_id, release)
+        try:
+            adapter.unlock(source_id, release)
+        except Exception as error:
+            # A gate the adapter refuses before sending anything leaves nothing uncertain on the platform.
+            # Release this attempt's claims, or every later run would skip the mix as "stopped at claimed".
+            if getattr(error, "nothing_sent", False):
+                for _, key, _ in claimed:
+                    if key in fresh and store.asset(key)["stage"] == "claimed":
+                        store.release_claim(key, "gate refused before any platform request: " + str(error)[:150])
+            raise
 
     digests = {}
     for index, (track, asset_key, raw_name) in enumerate(claimed):

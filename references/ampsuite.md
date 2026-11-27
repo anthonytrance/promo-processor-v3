@@ -17,8 +17,16 @@ path; the preview route is never accepted as a source file.
 
 The inspected page has a feedback form with leave_feedback, support, rating 1-10, fave_track and comments.
 Its presence was not proof of a download gate. Live original-file downloads worked without submitting
-the optional form. No feedback or decline was sent. A redirect, HTML response or changed mandatory gate
-is a review exception, not a reason to bypass it or invent a new submission contract.
+the optional form; feedback is never sent where downloads are already shown.
+
+Mandatory gate (2026-11-26): some labels (Rated Records, Trust Recordings, Hands In The Air) show no
+.web-link controls and say "Once feedback has been left you will be able to download the full tracks".
+Those releases were planned as "no downloadable audio offered" and never collected. Now such a page is
+`gated`. Each track gets an after-feedback placeholder and `unlock` posts the page's own form once to the
+same URL: leave_feedback=1, support=0, rating 7-9, fave_track = the extended mix (else the first track),
+comments, submit_feedback. Wording is persisted first. The proof is a fresh page with download controls.
+A still-locked page blocks automatic retries. download() then takes that track's WAV, else its MP3.
+Rated Records names its lengths "Long Mix" and "Short Mix"; the pipeline treats Long Mix as the extended.
 
 Pilot: Transcom, Jade's Touch, High Emotions Recordings. Extended Mix (79,531,280-byte WAV) and Intro Mix
 (88,943,480-byte WAV) were downloaded, decoded, converted to 16-bit 44.1 kHz AIFF, tagged and hash-verified

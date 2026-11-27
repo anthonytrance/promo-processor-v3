@@ -364,8 +364,13 @@ class CollectTests(unittest.TestCase):
         self.staging = Path(self.tmp.name) / "staging"
         self.held_notes = []
         self.exclusions = Path(self.tmp.name) / "exclusions.json"
-        patches = [mock.patch.object(pipeline, "STAGING", self.staging),
+        # Fixture audio is a few seconds long; tests that check the preview guard patch it back on.
+        patches = [mock.patch.object(pipeline, "PREVIEW_SECONDS", 0),
+                   mock.patch.object(pipeline, "STAGING", self.staging),
                    mock.patch.object(pipeline, "EXCLUSIONS", self.exclusions),
+                   # Never read the user's real Dropbox exclusion list or its local cache.
+                   mock.patch.object(pipeline, "EXCLUSIONS_REMOTE", None),
+                   mock.patch.object(pipeline, "EXCLUSIONS_CACHE", Path(self.tmp.name) / "exclusions-cache.csv"),
                    mock.patch("promo_remote.write_note", lambda client, path, problems: self.held_notes.append((path, problems))),
                    mock.patch.object(pipeline, "dropbox_skill", lambda: (None, None)),
                    mock.patch.object(pipeline, "deliver_file", self.fake_deliver),
@@ -517,6 +522,27 @@ class CollectTests(unittest.TestCase):
         self.assertEqual((adapter.downloads, adapter.unlocks), (0, 0))
         self.run_collect(adapter, allow_gate=True)
         self.assertEqual((adapter.downloads, adapter.unlocks), (1, 1))
+
+    def test_gate_refused_before_any_request_releases_the_claim(self):
+        adapter = FakeAdapter(gated=True)
+        refusal = RuntimeError("feedback route not verified")
+        refusal.nothing_sent = True
+        adapter.unlock = mock.Mock(side_effect=refusal)
+        with self.assertRaises(RuntimeError):
+            self.run_collect(adapter, allow_gate=True)
+        key = "mix:" + pipeline.mix_key("Test Artist - Test Song (Original Mix)")
+        self.assertEqual(self.store.asset(key)["stage"], "planned")
+        fresh = FakeAdapter()
+        self.run_collect(fresh)
+        self.assertEqual(fresh.downloads, 1)
+
+    def test_gate_failure_after_a_request_keeps_the_claim(self):
+        adapter = FakeAdapter(gated=True)
+        adapter.unlock = mock.Mock(side_effect=RuntimeError("feedback response lost"))
+        with self.assertRaises(RuntimeError):
+            self.run_collect(adapter, allow_gate=True)
+        key = "mix:" + pipeline.mix_key("Test Artist - Test Song (Original Mix)")
+        self.assertEqual(self.store.asset(key)["stage"], "claimed")
 
     def test_failed_download_leaves_an_uncertain_claim_that_blocks_blind_retry(self):
         adapter = FakeAdapter()
@@ -850,6 +876,13 @@ class ReportedDuplicateTests(OwnedVersionTests):
         owned = ["/music library/promos/latest promos/david broaders - polylith (dj version) [euphonic].mp3"]
         self.assertEqual(pipeline.version_kind("David Broaders - Polylith (DJ Version)"), "extended")
         self.assertEqual(self.decide("David Broaders - Polylith", owned), "skip")
+
+    def test_long_mix_is_the_extended_and_shares_a_group_with_its_short_mix(self):
+        self.assertEqual(pipeline.version_kind("Alan Sharkey - The Preacher (Long Mix)"), "extended")
+        self.assertEqual(pipeline.version_group("Alan Sharkey - The Preacher (Long Mix)"),
+                         pipeline.version_group("Alan Sharkey - The Preacher (Short Mix)"))
+        self.assertEqual(pipeline.version_kind("A - B (So Long Remix)"), "full")
+        self.assertNotEqual(pipeline.version_group("A - B (So Long Remix)"), pipeline.version_group("A - B (Remix)"))
 
     def test_remixer_typo_and_x_separator_are_the_same_mix(self):
         owned = ["/music library/promos/2026/09/soul central - strings of life un amore supremo (bart skils & weska remix) [drumcode].aif"]

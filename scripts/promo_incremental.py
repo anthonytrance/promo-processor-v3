@@ -19,7 +19,7 @@ MAX_AGE_SECONDS = 30 * 86400
 # Windows file timestamps can lead datetime.now() slightly; bounded skew is not fresh metadata forever.
 CLOCK_SKEW_SECONDS = 1
 MANIFEST_PLATFORMS = {"dropbox", "google-drive", "onedrive", "soundcloud", "disco"}
-PREFIXES = {"promo-cloud": "promo-cloud", "promoly": "promoly", "ampsuite": "ampsuite",
+PREFIXES = {"promo-cloud": "promo-cloud", "promoly": "promoly", "ampsuite": "ampsuite", "rsnt": "rsnt",
             "label-engine": "labelengine", "promochoons": "promochoons", "disco": "disco",
             "promo-delivery": "promo-delivery", "promopush": "promopush", "beatrolo": "beatrolo",
             "needlepool": "needlepool", "ctrl-promo": "ctrlpromo", "fatdrop": "fatdrop",

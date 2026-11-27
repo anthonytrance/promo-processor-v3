@@ -204,7 +204,9 @@ class LabelPortals:
         return ".bin" if file["type"] == "original" else "." + file["type"]
 
     def unlock(self, source_id, release):
-        raise RuntimeError("Verified label portals do not require feedback; never post optional public reviews")
+        error = RuntimeError("Verified label portals do not require feedback; never post optional public reviews")
+        error.nothing_sent = True  # refused locally; the pipeline may release this attempt's claims
+        raise error
 
     def download(self, source_id, file, destination):
         release = self.snapshot(source_id)

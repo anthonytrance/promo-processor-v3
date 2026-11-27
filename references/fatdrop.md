@@ -4,7 +4,10 @@
 Status on 2026-10-24: recipient session established, catalogue complete, original
 route identified from live metadata and guarded. No audio has been transferred
 live yet, because every in-window offer was already owned or needed a label
-opt-in. Feedback stays closed. Do not describe FATdrop as a live-proven downloader.
+opt-in. Do not describe FATdrop as a live-proven downloader.
+2026-11-26: the user authorised automatic feedback; `unlock` now sends it (below).
+2026-11-27: live-proven downloader. Three gated WAV originals (Seidy "Love Or Die",
+OUT313, OUT314) were unlocked by feedback, transferred and delivered as AIFF.
 
 ## Recipient routes and authentication
 
@@ -84,11 +87,24 @@ offers that file only when its audio id equals the id in the same track's
 `download()` logs a `platform_download` intent and syncs logs before the GET,
 streams with cookies only to FATdrop hosts, treats 401/403 as LoginRequired, and
 rejects html, json, text or zip responses. Size must match Content-Length.
+The download URL must carry the release key: `?k=<release "k">`, which
+`parse_release` stores as `feedback_key`; FATdrop's own player appends it. Without
+it the audio host answers HTTP 200 with a "Link not found" HTML page (seen live
+2026-11-27, rejected as a page, claim left uncertain). A missing or odd-shaped key
+raises ContractReview before any request.
 
 Feedback is required when `feedback_required_fields` is nonzero and
-`access.has_left_feedback` is false. `unlock` still refuses: the POST to
-`/feedback?k=<recipient-key>` has not been observed. Both in-window trance offers
-already had feedback left, so no pilot needed it.
+`access.has_left_feedback` is false. Contract, read from the recipient bundle
+(fatdrop-7.102.0) on 2026-11-26: POST `<feedback url>?k=<promo key>` with JSON
+`{comment, favourite: track id or null, rating: 1-5 stars}` and the session cookies.
+Mailed `/e/` links post to `promo.fatdrop.co.uk/recipient/feedback`, campaign links
+to `promos.fatdrop.co.uk/feedback`. `feedback_required_fields` bits: rating 1,
+comment 2, favourite 4, name 8, public-link email 16 and name 32. Name is taken
+from the signed-in recipient, so it needs no field. `unlock` refuses locally,
+sending nothing, when public-link fields or unknown bits are asked for, or name is
+required without a recipient name. The rating is the shared 7-9 out of 10, halved
+to stars. Wording is persisted first, 401/403 leaves it retryable, any other
+non-200 answer blocks automatic retries.
 
 ## CLI and reports
 
@@ -96,7 +112,7 @@ already had feedback left, so no pilot needed it.
 `fatdrop.py catalogue` needs the verified session.
 `fatdrop.py collect SOURCE_ID --dry-run` plans one offer without audio.
 `fatdrop.py collect SOURCE_ID --max-assets 1` is the only live form; a live run
-without `--max-assets` is refused, and feedback is never sent.
+without `--max-assets` is refused. Feedback is sent only for a feedback-locked offer.
 `fatdrop.py batch --dry-run --report <runtime-path>` reports every source; batch
 stays dry-run only.
 
@@ -112,8 +128,8 @@ removed with `os.remove` before a dry run to reparse.
   2 planned: OUT312 Wavetraxx & HKL "Chains Will Break (Extended Mix)" [Outburst
   Records] and DJ San "Ikigai" [Fluentia Music], both one WAV original, ungated,
   and both already in the library (skip). 4 HTTP calls.
-- No pilot: no in-window offer was both new and allowed. Live transfer, actual
-  bit depth and link expiry remain unverified.
+- 2026-10-24: no pilot was possible then. Live transfer was proven on 2026-11-27
+  (16-bit/44.1 kHz WAV originals); link expiry remains unverified.
 
 ## Open recommendations (shared files)
 

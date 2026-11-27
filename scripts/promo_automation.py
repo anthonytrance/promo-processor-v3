@@ -335,6 +335,8 @@ class Store:
         import win32crypt
         match = re.fullmatch(r"/review/releases/([^/]+)/?", urlsplit(url).path) if platform == "inflyte" else None
         remote_id = match.group(1) if match else remote_id
+        if platform == "rsnt" and (access := re.fullmatch(r"/promos/access/\d+/(\d+)/[0-9a-f]+/?", urlsplit(url).path)):
+            remote_id = access.group(1)  # the promo id; a reminder mail and the dashboard page are one source
         if platform == "promo-cloud" and urlsplit(url).path.lower() == "/targetedpromo/view":
             remote_id = parse_qs(urlsplit(url).query).get("promo", [None])[0]
         source_id = hashlib.sha256((platform + "|" + (remote_id or url)).encode()).hexdigest()[:20]
