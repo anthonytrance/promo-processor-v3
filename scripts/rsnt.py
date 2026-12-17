@@ -299,7 +299,7 @@ class RSNT:
         """One source per promo id inside the window, the mailed link first."""
         best = {}
         for sid, remote, discovered in self.store.db.execute(
-                "SELECT id,remote_id,discovered_at FROM sources WHERE platform='rsnt' ORDER BY discovered_at,id"):
+                "SELECT id,remote_id,discovered_at FROM sources WHERE platform='rsnt' ORDER BY discovered_at,id").fetchall():
             kind = link_kind(self.store.source_url(sid))
             age = self.offer_age(sid) if kind else None
             if age is None or age > max_age_days:

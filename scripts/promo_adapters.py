@@ -12,6 +12,7 @@ ADAPTERS = {
     "promoly": ("promoly", "Promoly"),
     "ampsuite": ("ampsuite", "Ampsuite"),
     "rsnt": ("rsnt", "RSNT"),
+    "r2r": ("r2r", "ReasonIIRise"),
     "label-engine": ("labelengine", "LabelEngine"),
     "promobox": ("promobox", "PromoBox"),
     "promochoons": ("promochoons", "Promochoons"),

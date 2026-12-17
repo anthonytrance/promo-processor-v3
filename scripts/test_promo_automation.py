@@ -110,18 +110,21 @@ class LogSyncTests(unittest.TestCase):
                 return page([file("Two.aiff", rev="2"), file("New.aiff"),
                              dropbox.files.DeletedMetadata(name="Gone.aiff", path_lower="/music library/a/gone.aiff")], "c2")
             client = SimpleNamespace(files_list_folder=full_list, files_list_folder_continue=resume)
-            with mock.patch.object(promo_automation, "dropbox_skill", return_value=(shared, client)):
-                self.assertEqual(promo_automation.index_library(store)["mode"], "full")
-                result = promo_automation.index_library(store)
-                self.assertEqual((result["mode"], result["changes"]), ("changes", 3))
-                paths = dict(store.db.execute("SELECT path, revision FROM library"))
-                self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in paths), ["new.aiff", "one.aiff", "two.aiff"])
-                self.assertEqual(paths["/music library/a/two.aiff"], "2")
-                listings["reset"] = True
-                self.assertEqual(promo_automation.index_library(store)["mode"], "full")
-                self.assertEqual(requests, ["full", "c1", "c2", "full"])
-                self.assertEqual(store.db.execute("SELECT count(*) FROM library").fetchone()[0], 3)
-            store.db.close()
+            try:
+                with mock.patch.object(promo_automation, "dropbox_skill", return_value=(shared, client)), \
+                        mock.patch.object(promo_automation, "SETTINGS", {"additional_library_roots": []}):
+                    self.assertEqual(promo_automation.index_library(store)["mode"], "full")
+                    result = promo_automation.index_library(store)
+                    self.assertEqual((result["mode"], result["changes"]), ("changes", 3))
+                    paths = dict(store.db.execute("SELECT path, revision FROM library"))
+                    self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in paths), ["new.aiff", "one.aiff", "two.aiff"])
+                    self.assertEqual(paths["/music library/a/two.aiff"], "2")
+                    listings["reset"] = True
+                    self.assertEqual(promo_automation.index_library(store)["mode"], "full")
+                    self.assertEqual(requests, ["full", "c1", "c2", "full"])
+                    self.assertEqual(store.db.execute("SELECT count(*) FROM library").fetchone()[0], 3)
+            finally:
+                store.db.close()
 
     def test_unverified_audit_upload_does_not_advance_checkpoint(self):
         with tempfile.TemporaryDirectory() as root:

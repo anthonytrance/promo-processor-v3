@@ -13,7 +13,7 @@ from dropbox.files import FileMetadata, FolderMetadata, RelocationPath
 from promo_automation import AUDIT, DEST, HOLD, SETTINGS, atomic_text, dropbox_skill
 
 BATCH_SIZE = 1000  # Dropbox's limit for one move batch.
-BATCH_POLLS, BATCH_WAIT = 120, 5
+BATCH_POLLS, BATCH_WAIT = 720, 5  # One hour: a 1000-file move took well over ten minutes.
 
 
 def key(path):

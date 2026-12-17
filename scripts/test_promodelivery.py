@@ -112,6 +112,16 @@ class PromoDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "exactly one"):
             platform.archive_track(paths + [paths[1]], "Alpha - Song (Extended Mix)", "wav")
 
+    def test_zip_tracks_match_when_archive_strips_artist_punctuation_only_with_exact_mix(self):
+        paths = [Path("01 Alpha Beta - Song (Extended Mix).wav"), Path("02 Alpha Beta - Song (Original Mix).wav")]
+        self.assertEqual(platform.archive_track(paths, "Alpha, Beta - Song (Extended Mix)", "wav"), paths[0])
+        self.assertEqual(platform.archive_track(paths, "Beta & Alpha - Song (Original Mix)", "wav"), paths[1])
+        with self.assertRaisesRegex(RuntimeError, "exactly one"):
+            platform.archive_track([paths[1]], "Alpha, Beta - Song (Extended Mix)", "wav")
+        with self.assertRaisesRegex(RuntimeError, "exactly one"):
+            platform.archive_track([paths[0], Path("03 Beta Alpha - Song (Extended Mix).wav")],
+                                   "Alpha, Beta - Song (Extended Mix)", "wav")
+
 
 if __name__ == "__main__":
     unittest.main()

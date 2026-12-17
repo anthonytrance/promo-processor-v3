@@ -220,12 +220,14 @@ class PromoPush:
             "comment": row["comment"], "uuid": uuid},
             headers={"X-CSRFToken": self.session.cookies.get("csrftoken") or "", "X-Requested-With": "XMLHttpRequest",
                      "Referer": self.store.source_url(source_id)})
-        if response.status_code != 200 or not response.text.strip():
-            self.store.event(source_id, "feedback", "uncertain", http=response.status_code)
-            raise RuntimeError(f"PromoPush reaction answered HTTP {response.status_code}; inspect before retrying")
+        body = (response.text or "").strip()
+        if (response.status_code != 200 or not body or body.startswith("<")
+                or re.search(r"\b(?:error|invalid|forbidden|failed|login)\b", body, re.I)):
+            self.store.event(source_id, "feedback", "uncertain", http=response.status_code, answer=body[:120])
+            raise RuntimeError(f"PromoPush reaction answered HTTP {response.status_code} without confirmation; inspect before retrying")
         self.store.db.execute("UPDATE feedback SET status='submitted',submitted_at=? WHERE source_id=?", (now(), source_id))
         self.store.db.commit()
-        self.store.event(source_id, "feedback", "submitted", answer=re.sub(r"\s+", " ", response.text)[:40])
+        self.store.event(source_id, "feedback", "submitted", answer=re.sub(r"\s+", " ", body)[:40])
         self.store.sync_logs()
 
     def download(self, source_id, file, destination):
@@ -251,7 +253,7 @@ class PromoPush:
     def campaigns(self, max_age_days=30):
         """One source per campaign: the newest mail's link. Reminders and the in-browser copy share the package id."""
         best = {}
-        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform='promopush' ORDER BY discovered_at,id"):
+        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform='promopush' ORDER BY discovered_at,id").fetchall():
             url = self.store.source_url(sid)
             target = campaign_query(url)
             age = newest_offer_age(self.store, sid)

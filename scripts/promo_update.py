@@ -127,6 +127,8 @@ def discover_pass(store, platform, run_dir, age_days, refresh_metadata=False):
     try:
         report["catalogue"] = compact(refresh_catalogue(adapter, platform, age_days))
     except Exception as error:
+        if store.db.in_transaction:
+            store.db.rollback()
         # A catalogue failure never hides the mailed offers; they are still planned below.
         report["catalogue_error"] = type(error).__name__ + ": " + safe_error(error)
     if getattr(adapter, "collection_enabled", True) is False:
@@ -139,6 +141,8 @@ def discover_pass(store, platform, run_dir, age_days, refresh_metadata=False):
     try:
         selected = window_sources(store, adapter, platform, age_days)
     except Exception as error:
+        if store.db.in_transaction:
+            store.db.rollback()
         report.update(state="failed", finished=now(), source_selection_error=safe_error(error))
         save(report_path, report)
         store.event(None, "update", "platform_failed", platform=platform, error=report["source_selection_error"])
@@ -164,6 +168,8 @@ def discover_pass(store, platform, run_dir, age_days, refresh_metadata=False):
                     adapter.prepare_source(sid)
                 entry.update(state="planned", plan=collect_release(store, planning_adapter, sid, library, dry_run=True))
             except Exception as error:
+                if store.db.in_transaction:
+                    store.db.rollback()
                 entry.update(state=classify(error), reason=safe_error(error), error_type=type(error).__name__)
                 if entry["state"] in {"unavailable", "ignored_link"}:
                     store.event(sid, "update", entry["state"], platform=platform, reason=entry["reason"])
@@ -323,6 +329,8 @@ def collect_pass(store, platform, run_dir, reconcile=False):
                     adapter.cleanup_source(sid, result)
                 current["result"] = result
             except Exception as error:
+                if store.db.in_transaction:
+                    store.db.rollback()
                 current.update(state=classify(error), reason=safe_error(error), error_type=type(error).__name__)
                 if current["state"] in {"unavailable", "ignored_link"}:
                     store.event(sid, "update", current["state"], platform=platform, reason=current["reason"])
@@ -391,7 +399,7 @@ def housekeeping(store, run_dir, keep_runs=3, source_cache_days=60):
     # Planning caches are named <platform>-<source id>.dpapi. Only those of known promos whose newest mail is far
     # past the offer window go; sessions, catalogues and feedback receipts never match this pattern.
     newest = {}
-    for sid, received in store.db.execute("SELECT source_id, received FROM messages"):
+    for sid, received in store.db.execute("SELECT source_id, received FROM messages").fetchall():
         try:
             newest[sid] = max(newest.get(sid, 0), email.utils.parsedate_to_datetime(received).timestamp())
         except (TypeError, ValueError):
@@ -410,10 +418,27 @@ def housekeeping(store, run_dir, keep_runs=3, source_cache_days=60):
     return removed
 
 
+# Platforms where streaming-only releases without download buttons are normal and not a parser/form bug.
+STREAM_ONLY_NORMAL = {"soundcloud", "disco"}
+
+
+def _log_tail(path):
+    """Last non-empty error line from a failed phase log, with URLs redacted."""
+    path = Path(path)
+    if not path.is_file():
+        return ""
+    try:
+        lines = [line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+    except OSError:
+        return ""
+    return safe_error(lines[-1]) if lines else ""
+
+
 def final_states(run_dir, platforms=PLATFORMS, store=None):
     """Latest state per release over discovery, collection and reconcile, so a recovered failure is not reported."""
-    states, notes = {}, {"catalogue_errors": [], "collection_disabled": [], "upgrades": set(), "length_questions": set(),
-                     "reclassified": {}}
+    states = {}
+    notes = {"catalogue_errors": [], "collection_disabled": [], "upgrades": set(), "length_questions": set(),
+             "reclassified": {}, "reasons": {}, "uncertain_tracks": {}, "empty_releases": {}}
     evidence = {row["source_id"]: row for row in load(run_dir / "availability-live-evidence.json", {}).get("results", [])}
     for platform in platforms:
         for suffix in ("-plan", "", "-reconcile"):
@@ -435,13 +460,72 @@ def final_states(run_dir, platforms=PLATFORMS, store=None):
                     except (ValueError, TypeError):
                         pass
                 state = reviewed_state(platform, release, url, evidence.get(sid))
-                states[(platform, sid)] = (state, release.get("release") or "")
+                name = release.get("release") or ""
+                reason = release.get("reason") or ""
+                states[(platform, sid)] = (state, name)
+                if reason:
+                    notes["reasons"][(platform, sid)] = reason
+                elif state in {"finished", "nothing_to_collect"}:
+                    notes["reasons"].pop((platform, sid), None)
                 notes["reclassified"].pop((platform, sid), None)
                 if state != release["state"]:
                     notes["reclassified"][(platform, sid)] = {
-                        "platform": platform, "source_id": sid, "release": release.get("release"),
-                        "original_state": release["state"], "state": state, "reason": release.get("reason")}
+                        "platform": platform, "source_id": sid, "release": name,
+                        "original_state": release["state"], "state": state, "reason": reason}
+                # 2026-11-30: track-level uncertain/needs_review/claim_denied and empty downloadable lists were
+                # previously invisible in summary.json (hiding stuck claims and empty forms across runs).
+                payload = release.get("result") or release.get("plan") or {}
+                tracks = payload.get("tracks") if isinstance(payload, dict) else None
+                if isinstance(tracks, list) and state in {"planned", "finished", "nothing_to_collect"}:
+                    uncertain = []
+                    for t in tracks:
+                        act = t.get("action")
+                        why = t.get("reason") or ""
+                        if act in {"uncertain", "needs_review", "claim_denied"}:
+                            if "lengths cannot be compared" in why or "stopped at not_wanted" in why:
+                                continue
+                            uncertain.append({"platform": platform, "release": name,
+                                              "track": t.get("track") or "", "action": act, "reason": why})
+                    if uncertain:
+                        notes["uncertain_tracks"][(platform, sid)] = uncertain
+                    else:
+                        notes["uncertain_tracks"].pop((platform, sid), None)
+                    if platform not in STREAM_ONLY_NORMAL and (
+                            not tracks or all(t.get("action") == "unavailable" for t in tracks)):
+                        notes["empty_releases"][(platform, sid)] = {
+                            "platform": platform, "release": name, "tracks": len(tracks),
+                            "warnings": payload.get("warnings") or []}
+                    else:
+                        notes["empty_releases"].pop((platform, sid), None)
     return states, notes
+
+
+def _stuck_db_items(store, platforms):
+    """Uncertain/rejected feedback forms and unresolved claimed/downloaded/processed assets in the database."""
+    plat_set = set(platforms)
+    stuck_feedback = []
+    for row in store.db.execute(
+            "SELECT f.source_id, f.status, f.chosen_at, s.platform, s.subject "
+            "FROM feedback f LEFT JOIN sources s ON s.id=f.source_id "
+            "WHERE f.status IN ('submitting', 'rejected') ORDER BY f.chosen_at DESC"):
+        if not plat_set or row["platform"] in plat_set:
+            stuck_feedback.append({"platform": row["platform"] or "unknown", "source_id": row["source_id"],
+                                   "release": row["subject"] or row["source_id"], "status": row["status"]})
+    stuck_claims = []
+    for row in store.db.execute(
+            "SELECT a.asset_key, a.stage, a.title, a.updated_at, a.metadata, s.platform, s.subject "
+            "FROM assets a LEFT JOIN sources s ON s.id=a.source_id "
+            "WHERE a.stage IN ('claimed', 'downloaded', 'processed') ORDER BY a.updated_at DESC"):
+        if not plat_set or row["platform"] in plat_set:
+            meta = {}
+            try:
+                meta = json.loads(row["metadata"] or "{}")
+            except ValueError:
+                pass
+            stuck_claims.append({"platform": row["platform"] or "unknown", "stage": row["stage"],
+                                 "track": row["title"] or row["asset_key"], "release": row["subject"] or "",
+                                 "updated_at": row["updated_at"], "error": safe_error(meta.get("error", ""))})
+    return stuck_feedback, stuck_claims
 
 
 def summary(store, run_dir, platforms=PLATFORMS):
@@ -452,8 +536,22 @@ def summary(store, run_dir, platforms=PLATFORMS):
     states, notes = final_states(run_dir, platforms, store)
     pick = lambda wanted: sorted({f"{p}: {name}" for (p, _), (state, name) in states.items() if state == wanted})
     exceptions, unavailable = pick("exception"), pick("unavailable")
+    exception_details = sorted(
+        [{"platform": p, "release": name, "reason": notes["reasons"].get((p, sid), "")}
+         for (p, sid), (state, name) in states.items() if state == "exception"],
+        key=lambda x: (x["platform"], x["release"]))
+    blocked_states = {"access_blocked", "blocked", "consent_required"}
+    blocked = Counter(p for (p, _), (state, _) in states.items() if state in blocked_states)
+    blocked_details = sorted(
+        [{"platform": p, "state": state, "release": name, "reason": notes["reasons"].get((p, sid), "")}
+         for (p, sid), (state, name) in states.items() if state in blocked_states],
+        key=lambda x: (x["platform"], x["state"], x["release"]))
+    uncertain_tracks = sorted(
+        [item for items in notes["uncertain_tracks"].values() for item in items],
+        key=lambda x: (x["platform"], x["release"], x["track"]))
+    empty_releases = sorted(notes["empty_releases"].values(), key=lambda x: (x["platform"], x["release"]))
+    stuck_feedback, stuck_claims = _stuck_db_items(store, platforms)
     ignored = pick("ignored_link")
-    blocked = Counter(p for (p, _), (state, _) in states.items() if state in {"access_blocked", "blocked", "consent_required"})
     audit = load(run_dir / "final-audit.json", {})
     leftovers = load(STATE / "research-leftovers.json", [])
     choices = load(run_dir / "global-plan.json", {}).get("choices", [])
@@ -461,7 +559,10 @@ def summary(store, run_dir, platforms=PLATFORMS):
     # 2026-11-12: as_of tells a reader whether a later audit or research run already refreshed this summary.
     result = {"as_of": now(), "delivered": len({p for p in delivered if p}), "audit": audit.get("counts", {}),
               "ready_to_merge": audit.get("ready_to_merge", False), "exceptions": exceptions,
-              "unavailable_releases": unavailable, "blocked_by_platform": dict(blocked),
+              "exception_details": exception_details, "unavailable_releases": unavailable,
+              "blocked_by_platform": dict(blocked), "blocked_details": blocked_details,
+              "uncertain_tracks": uncertain_tracks, "empty_releases": empty_releases,
+              "stuck_feedback": stuck_feedback, "stuck_claims": stuck_claims,
               "ignored_links": ignored, "outcome_reclassifications": list(notes["reclassified"].values()),
               "failure_unit": "promo entries, not individual tracks",
               "actionable_campaign_titles": sorted({name for (state, name) in states.values() if state == "exception"}),
@@ -471,12 +572,53 @@ def summary(store, run_dir, platforms=PLATFORMS):
                   {"file": r["name"], "state": r["state"], "evidence": r.get("evidence", [])} for r in leftovers]}
     # A worker can fail before it reports any release. Do not let an empty plan
     # turn that platform-wide coverage gap into an apparently clean summary.
-    phase_failures = [{"phase": step.get("phase"), "platform": step.get("platform"),
-                       "exit_code": step.get("exit_code")} for step in manifest.get("phases", [])
-                      if step.get("state") == "failed"]
+    phase_failures = []
+    for step in manifest.get("phases", []):
+        if step.get("state") == "failed":
+            log_name = (f"{step['platform']}-{step['phase']}.log" if step.get("platform") else f"{step['phase']}.log")
+            entry = {"phase": step.get("phase"), "platform": step.get("platform"), "exit_code": step.get("exit_code")}
+            tail = _log_tail(run_dir / log_name)
+            if tail:
+                entry["tail"] = tail
+            phase_failures.append(entry)
     result["phase_failures"] = phase_failures
-    lines = [f"{result['delivered']} new files delivered to {manifest['destination']}.",
-             "Final audit: " + ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in result["audit"].items()) + "."]
+
+    alerts = []
+    if phase_failures:
+        alerts.append("PHASE FAILURES: " + "; ".join(
+            ((step["platform"] + " ") if step.get("platform") else "") + str(step.get("phase"))
+            + (f" ({step['tail']})" if step.get("tail") else "")
+            for step in phase_failures) + ".")
+    if notes["catalogue_errors"]:
+        alerts.append("LOGIN / CATALOGUE FAILURES: " + "; ".join(notes["catalogue_errors"]) + ".")
+    if stuck_feedback:
+        alerts.append("FEEDBACK FORM ERRORS (stuck/rejected): " + "; ".join(
+            f"{f['platform']}: {f['release']} ({f['status']})" for f in stuck_feedback) + ".")
+    if exception_details:
+        alerts.append(f"FAILED PROMOS ({len(exception_details)}): " + "; ".join(
+            f"{e['platform']}: {e['release']}" + (f" [{e['reason']}]" if e["reason"] else "")
+            for e in exception_details) + ".")
+    if uncertain_tracks:
+        alerts.append(f"STUCK / UNCERTAIN TRACKS THIS RUN ({len(uncertain_tracks)}): " + "; ".join(
+            f"{u['platform']}: {u['track']} ({u['reason'] or u['action']})" for u in uncertain_tracks) + ".")
+    if empty_releases:
+        alerts.append(f"RELEASES WITH NO DOWNLOADABLE FILES ({len(empty_releases)}): " + "; ".join(
+            f"{r['platform']}: {r['release']}" for r in empty_releases) + ".")
+    if stuck_claims:
+        alerts.append(f"UNRESOLVED CLAIMED ASSETS IN DB ({len(stuck_claims)}): " + "; ".join(
+            f"{c['platform']}: {c['track']} (stage={c['stage']}" + (f", {c['error']}" if c["error"] else "") + ")"
+            for c in stuck_claims) + ".")
+    if blocked_details:
+        alerts.append(f"BLOCKED PROMOS ({len(blocked_details)}): " + "; ".join(
+            f"{b['platform']}: {b['release']} ({b['state']}" + (f": {b['reason']}" if b["reason"] else "") + ")"
+            for b in blocked_details) + ".")
+
+    lines = []
+    if alerts:
+        lines.append("ATTENTION - ISSUES NEEDING ACTION:")
+        lines.extend(alerts)
+    lines.append(f"{result['delivered']} new files delivered to {manifest['destination']}.")
+    lines.append("Final audit: " + ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in result["audit"].items()) + ".")
     if manifest.get("continues_pass"):
         lines.append(f"This run continued the run started {manifest['pass_started']}, so lossless copies could replace its lossy ones.")
     if choices:

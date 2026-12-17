@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 from promo_automation import Store, now
+from promo_outcomes import ReleaseUnavailable
 from promo_cloud import FEEDBACK_CLOSERS, FEEDBACK_OPENERS, protect_json, read_protected_json
 from promo_mail import discover, newest_offer_age
 from promo_pipeline import LibraryIndex, collect_release, mix_key, version_kind, write_stream
@@ -74,15 +75,34 @@ def parse_page(text):
             "cdn_host": cdn.hostname}
 
 
+def _artist_words_key(key):
+    artists, sep, rest = (key or "").partition("|")
+    if not sep:
+        return None
+    words = sorted(w for w in re.split(r"[\s;]+", artists) if w)
+    return (tuple(words), rest) if words else None
+
+
 def archive_track(paths, name, kind):
     """Match archive members by parsed mix identity, never by ZIP ordering or a guessed CDN filename."""
-    matches = []
+    target = mix_key(name)
+    matches, candidate_keys = [], []
     for path in paths:
         if path.suffix.lower() != "." + kind:
             continue
         candidates = [parse_filename(n, {}) for n in {path.name, re.sub(r"^\d{1,3}[. _-]+", "", path.name)}]
-        if any(mix_key(f"{p.get('artist')} - {p.get('title')}") == mix_key(name) for p in candidates):
+        keys = [mix_key(f"{p.get('artist')} - {p.get('title')}") for p in candidates]
+        candidate_keys.append((path, keys))
+        if target in keys:
             matches.append(path)
+    if not matches:
+        # Some share ZIPs strip artist punctuation (for example "A, B" becoming "A B" in the WAV entry).
+        # Fall back only when the title/mix portion is identical and the artist word bags match uniquely.
+        target_words = _artist_words_key(target)
+        if target_words is not None:
+            for path, keys in candidate_keys:
+                if any(_artist_words_key(k) == target_words for k in keys):
+                    matches.append(path)
     if len(matches) != 1:
         raise RuntimeError("Original ZIP does not identify exactly one file for " + name)
     return matches[0]
@@ -186,7 +206,12 @@ class PromoDelivery:
             params = {"fn": file["archive"]["filename"], "u": file["archive"]["user"]}
             check = self.request("GET", "downloadcheck.php?" + urlencode(params))
             try:
-                if check.status_code != 200 or check.text.strip() != "1":
+                answer = check.text.strip()
+                if check.status_code == 200 and answer and answer != "1":
+                    # 2026-11-30: the page itself shows "Out of downloads: <answer>" for any answer but 1. SilMax
+                    # answered "2" after the 13 Nov download whose Dropbox upload timed out; the quota is spent.
+                    raise ReleaseUnavailable(f"Promo Delivery: out of downloads (check answered {answer[:20]})")
+                if check.status_code != 200 or answer != "1":
                     raise RuntimeError("Promo Delivery original download check refused the ZIP")
             finally:
                 check.close()

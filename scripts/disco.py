@@ -18,7 +18,7 @@ from promo_pipeline import LibraryIndex, collect_release, write_stream
 from promo_outcomes import NotARelease
 
 AUDIO = {"wav": "wav", "aif": "aiff", "aiff": "aiff", "flac": "flac", "mp3": "mp3", "m4a": "m4a"}
-SHARE_PATHS = ("/share-new/", "/p/", "/share/")
+SHARE_PATHS = ("/share-new/", "/p/", "/share/", "/playlist-new/")  # playlist-new: Bounce & Bass, 2026-11-30
 _CATALOGUE = re.compile(r"^\s*[A-Z]{2,8}\s?\d{2,5}[A-Z]?\s*:")
 
 

@@ -12,8 +12,9 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
 from curl_cffi import requests
+import keyring
 
-from promo_automation import ACCOUNT, Store, now
+from promo_automation import ACCOUNT, CREDENTIAL_SERVICE, Store, now
 from promo_cloud import FEEDBACK_CLOSERS, FEEDBACK_OPENERS, protect_json, read_protected_json
 from promo_mail import discover, newest_offer_age
 from promo_pipeline import LibraryIndex, collect_release, write_stream
@@ -22,6 +23,10 @@ BASE = "https://www.beatrolo.com"
 HOSTS = {"beatrolo.com", "www.beatrolo.com"}
 AUDIO = {"wav", "aif", "aiff", "flac", "mp3", "m4a", "ogg"}
 REDIRECTS = {301, 302, 303, 307, 308}
+
+
+class LoginRequired(RuntimeError):
+    """Saved BeatRolo portal session expired or missing and needs login refresh."""
 
 
 def secure_host(parsed, hosts=HOSTS):
@@ -178,31 +183,52 @@ class BeatRolo:
     def release(self, source_id):
         return normalize_release(self.snapshot(source_id))
 
-    def login(self, credential_file):
-        """Use an explicitly supplied DPAPI JSON {email,password}; never print credentials."""
-        creds = read_protected_json(credential_file)
-        if creds.get("email", "").casefold() != ACCOUNT.casefold():
+    def _login_with_credentials(self, email, password):
+        if email.casefold() != ACCOUNT.casefold():
             raise RuntimeError("BeatRolo login mailbox does not match configured mailbox")
         self.store.event(None, "login", "intent", platform=self.platform, platform_effect="creates recipient portal session")
         self.store.sync_logs()
-        response = self._request("POST", "/api/portal/login", json={"email": creds["email"], "password": creds["password"],
-                                                                  "rememberMe": True})
+        response = self._request("POST", "/api/portal/login", json={"email": email, "password": password, "rememberMe": True})
         try:
             if response.status_code != 200:
-                raise RuntimeError(f"BeatRolo portal login HTTP {response.status_code}")
+                raise LoginRequired(f"BeatRolo portal login HTTP {response.status_code}")
         finally:
             response.close()
         protect_json(self.session_path, {"cookies": dict(self.session.cookies)})
         self.store.event(None, "login", "confirmed", platform=self.platform)
         return {"logged_in": True}
 
+    def login(self, credential_file):
+        """Use an explicitly supplied DPAPI JSON {email,password}; never print credentials."""
+        creds = read_protected_json(credential_file)
+        return self._login_with_credentials(creds.get("email", ""), creds["password"])
+
+    def login_from_keyring(self):
+        """Renew the portal session from Windows Credential Manager when a password was saved for this account."""
+        secret = keyring.get_password(CREDENTIAL_SERVICE, f"beatrolo:{ACCOUNT}") if ACCOUNT else None
+        if not secret:
+            return False
+        self._login_with_credentials(ACCOUNT, secret)
+        return True
+
     def discover_catalogue(self):
         if not self.session_path.exists():
-            return {"available": False, "reason": "No saved recipient portal session; mail recipient links remain usable", "sources": []}
+            if not self.login_from_keyring():
+                return {"available": False, "reason": "No saved recipient portal session; mail recipient links remain usable", "sources": []}
         self.store.event(None, "catalogue", "intent", platform=self.platform, platform_effect="read recipient promo inbox only")
         self.store.sync_logs()
         response = self._request("GET", "/api/portal/inbox")
+        if response.status_code in {401, 403}:
+            # 2026-11-30: renew once from saved keyring password before failing with LoginRequired.
+            status = response.status_code
+            response.close()
+            if self.login_from_keyring():
+                response = self._request("GET", "/api/portal/inbox")
+            else:
+                raise LoginRequired(f"BeatRolo portal inbox HTTP {status}; recipient login needs refresh")
         try:
+            if response.status_code in {401, 403}:
+                raise LoginRequired(f"BeatRolo portal inbox HTTP {response.status_code}; recipient login needs refresh")
             if response.status_code != 200:
                 raise RuntimeError(f"BeatRolo portal inbox HTTP {response.status_code}; recipient login needs refresh")
             rows = response.json()
@@ -221,7 +247,7 @@ class BeatRolo:
             remote = str(row.get("promoId") or token)
             existing = self.store.db.execute("SELECT id FROM sources WHERE platform=? AND remote_id=?", (self.platform, remote)).fetchone()
             if not existing:
-                for saved in self.store.db.execute("SELECT id FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)):
+                for saved in self.store.db.execute("SELECT id FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)).fetchall():
                     target = recipient_link(self.store.source_url(saved[0]))
                     if target and target[0] == token:
                         self.store.db.execute("UPDATE sources SET remote_id=? WHERE id=?", (remote, saved[0]))
@@ -346,7 +372,7 @@ class BeatRolo:
 
     def campaigns(self, max_age_days=30):
         best = {}
-        for row in self.store.db.execute("SELECT id,metadata FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)):
+        for row in self.store.db.execute("SELECT id,metadata FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)).fetchall():
             target = recipient_link(self.store.source_url(row["id"]))
             age = newest_offer_age(self.store, row["id"])
             if age is None:

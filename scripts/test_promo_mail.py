@@ -173,5 +173,57 @@ class UnknownSourceTests(unittest.TestCase):
                 store.db.close()
 
 
+class TrackerExpansionTests(unittest.TestCase):
+    """2026-11-30: promos behind Brevo, YAMM and Disco trackers were never collected."""
+
+    def test_disco_tracker_decodes_locally(self):
+        import base64
+        target = "https://label.disco.ac/share-new/1/user/2?signature=x"
+        value = base64.b32encode(target.encode()).decode().rstrip("=")
+        url = f"https://ab12.disco-tracking.net/campaign_redir?business_id=1&url={value}"
+        with mock.patch.object(mail.requests, "get") as get:
+            out = mail.expand_tracker_links({url}, footer={url})
+        get.assert_not_called()
+        self.assertIn(target, out)
+        self.assertEqual(mail.route(target), "disco")
+
+    def test_brevo_meta_refresh_and_footer_skipped(self):
+        click = "https://ab.r.sp1-brevo.net/mk/cl/f/sh/abc/def"
+        unsub = "https://ab.r.sp1-brevo.net/mk/un/v2/sh/abc/def"
+        footer = "https://ab.r.sp1-brevo.net/mk/cl/f/sh/zzz/yyy"
+        page = SimpleNamespace(status_code=200, headers={}, close=lambda: None,
+                               text='<meta http-equiv="refresh" content="0.0;https://www.dropbox.com/scl/fo/a/b?rlkey=c&amp;dl=0">')
+        with mock.patch.object(mail.requests, "get", return_value=page) as get:
+            out = mail.expand_tracker_links({click, unsub, footer}, footer={footer})
+        self.assertEqual(get.call_count, 1)
+        self.assertIn("https://www.dropbox.com/scl/fo/a/b?rlkey=c&dl=0", out)
+        self.assertIn(unsub, out)
+
+    def test_yamm_location_header(self):
+        url = "https://revealed-dot-yamm-track.appspot.com/2abc"
+        reply = SimpleNamespace(status_code=302, headers={"location": "https://www.dropbox.com/scl/fo/x/y?rlkey=z"},
+                                text="", close=lambda: None)
+        with mock.patch.object(mail.requests, "get", return_value=reply):
+            out = mail.expand_tracker_links({url})
+        self.assertEqual(mail.route(next(iter(out))), "dropbox")
+
+    def test_disco_playlist_new_routes(self):
+        self.assertEqual(mail.route("https://label.disco.ac/playlist-new/12345?signature=v2"), "disco")
+
+    def test_clean_link_strips_glued_text_after_unmatched_paren(self):
+        self.assertEqual(mail.clean_link("https://soundcloud.com/examplelabel)YouTube"), "https://soundcloud.com/examplelabel")
+        self.assertEqual(mail.clean_link("https://example.invalid/Track_(Extended_Mix)"), "https://example.invalid/Track_(Extended_Mix)")
+
+    def test_drop_truncated_dropbox_links_removes_missing_rlkey_duplicate(self):
+        full = "https://www.dropbox.com/scl/fo/abc123/fullkey?rlkey=secret&dl=0"
+        short = "https://www.dropbox.com/scl/fo/abc123/fullke"
+        solo = "https://www.dropbox.com/scl/fo/other999/onlycopy"
+        self.assertEqual(mail.drop_truncated_dropbox_links({full, short, solo}), {full, solo})
+
+    def test_lnk_to_is_noise_host(self):
+        self.assertTrue(mail.noise_host("lnk.to"))
+        self.assertTrue(mail.noise_host("label.lnk.to"))
+
+
 if __name__ == "__main__":
     unittest.main()

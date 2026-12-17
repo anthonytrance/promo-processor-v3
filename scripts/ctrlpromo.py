@@ -200,7 +200,7 @@ class CtrlPromo:
     def sign_in(self):
         """Open the newest mailed recipient link (it lands on its own promo page), which signs the account in."""
         keyed = []
-        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)):
+        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)).fetchall():
             target = recipient_link(self.store.source_url(sid))
             if target and target[1]:
                 keyed.append(((newest_offer_age(self.store, sid) or 1e9), sid, target))
@@ -309,7 +309,7 @@ class CtrlPromo:
         cards = {card["id"]: card for card in listing["cards"]}
         protect_json(self.catalogue_path, {"cards": cards, "count": listing["count"], "complete": complete, "read_at": now()})
         mailed = {}
-        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)):
+        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)).fetchall():
             target = recipient_link(self.store.source_url(sid))
             if target:
                 mailed.setdefault(target[0], []).append(sid)
@@ -432,7 +432,7 @@ class CtrlPromo:
 
     def campaigns(self, max_age_days=30):
         best, outside = {}, []
-        for row in self.store.db.execute("SELECT id,metadata FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)):
+        for row in self.store.db.execute("SELECT id,metadata FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)).fetchall():
             target = recipient_link(self.store.source_url(row["id"]))
             if not target:
                 continue
@@ -459,7 +459,7 @@ class CtrlPromo:
             catalogue = {"available": False, "reason": str(error)}
         selected, outside = self.campaigns(max_age_days)
         excluded = []
-        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)):
+        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)).fetchall():
             if not recipient_link(self.store.source_url(sid)):
                 excluded.append(sid)  # homepage/footer rows routed by domain; never opened
         library, report, seen = LibraryIndex(self.store), [], set()

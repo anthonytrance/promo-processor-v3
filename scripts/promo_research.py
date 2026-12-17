@@ -555,7 +555,7 @@ def shorter_versions(rows):
     return skip
 
 
-def discard_excluded(store, client, path, asset_key, source_id, track, reason, note=False):
+def discard_excluded(store, client, path, asset_key, source_id, track, reason, note=False, label=None):
     """Remove a file that is on the user's exclusion list from Dropbox; it is never delivered again."""
     from promo_remote import delete_note
     store.event(source_id, "cleanup", "excluded_removal_intent", track=track, reason=reason, dropbox_path=path)
@@ -569,8 +569,15 @@ def discard_excluded(store, client, path, asset_key, source_id, track, reason, n
         delete_note(client, path)
     with store.db:
         store.db.execute("DELETE FROM library WHERE path=?", (path.lower(),))
+        if asset_key:
+            store.db.execute("DELETE FROM claims WHERE asset_key=?", (asset_key,))
     if asset_key:
-        store.asset_update(asset_key, "excluded_label", dropbox_path=None)
+        row = store.asset(asset_key)
+        meta = json.loads((row["metadata"] if row else None) or "{}")
+        if label:
+            meta["label"] = label
+        meta["excluded"] = reason
+        store.asset_update(asset_key, "excluded_label", dropbox_path=None, metadata=json.dumps(meta))
     store.event(source_id, "cleanup", "excluded_removed", track=track, reason=reason)
 
 
@@ -603,7 +610,7 @@ def purge_excluded(store, client, deliver, rules=None):
         removed.append({"file": Path(path).name, "reason": reason})
         if deliver:
             discard_excluded(store, client, path, asset and asset["asset_key"], asset and asset["source_id"],
-                             name, reason)
+                             name, reason, label=label)
     return removed
 
 
@@ -640,14 +647,14 @@ def run(store, run_dir, deliver=False, search=beatport_search, client=None):
     skip = shorter_versions([row for _, _, row in pending])
     rules = load_exclusions()
     for item, resolution, row in pending:
-        reason = excluded({"name": row["final_name"], "label": (resolution or {}).get("label") or item.get("tag_label")},
-                          {}, rules)
+        resolved_label = (resolution or {}).get("label") or item.get("tag_label")
+        reason = excluded({"name": row["final_name"], "label": resolved_label}, {}, rules)
         if reason:
             # 2026-10-24: research that lands on an excluded label or artist removes the file.
             row.update(state="excluded", reason=reason)
             if deliver:
                 discard_excluded(store, client, item["remote"].path_display, item.get("asset_key"), item["source_id"],
-                                 row["final_name"], reason, note=True)
+                                 row["final_name"], reason, note=True, label=resolved_label)
         elif (row["source_id"], row["final_name"]) in skip or any(i.startswith("Shorter version") for i in row["issues"] or []):
             row["state"] = "shorter_version_skipped"
             if deliver:

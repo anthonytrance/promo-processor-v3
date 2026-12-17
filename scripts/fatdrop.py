@@ -57,7 +57,7 @@ def recipient_link(url):
     return None
 
 
-def bootstrap_commits(text):
+def bootstrap_payload(text):
     """Read server-rendered JSON, without executing or attempting to repair JavaScript."""
     soup = BeautifulSoup(text, "html.parser")
     for script in soup.select("script:not([src])"):
@@ -67,10 +67,15 @@ def bootstrap_commits(text):
                 data, _ = json.JSONDecoder().raw_decode(body[match.end():])
             except (ValueError, TypeError):
                 continue
-            commits = data.get("bootstrap_store_commits") if isinstance(data, dict) else None
-            if isinstance(commits, list):
-                return commits
-    return []
+            if isinstance(data, dict) and (isinstance(data.get("bootstrap_store_commits"), list) or data.get("error")):
+                return data
+    return {}
+
+
+def bootstrap_commits(text):
+    """Read server-rendered bootstrap commits, without executing or attempting to repair JavaScript."""
+    commits = bootstrap_payload(text).get("bootstrap_store_commits")
+    return commits if isinstance(commits, list) else []
 
 
 def inspect_page(text):
@@ -85,7 +90,20 @@ def inspect_page(text):
         raise LoginRequired("FATdrop recipient login has expired")
     if any(x in body for x in ("this promo has expired", "this promo is no longer available", "promo not found")):
         raise Unavailable("FATdrop explicitly reports this promo unavailable")
-    commits = bootstrap_commits(text)
+    payload_data = bootstrap_payload(text)
+    error_obj = payload_data.get("error")
+    if error_obj:
+        # 2026-11-30: FATdrop error launcher embeds {"error": {"message": ..., "type": "PublicLinkCreditError"}}.
+        err_type = error_obj.get("type", "") if isinstance(error_obj, dict) else ""
+        err_msg = (error_obj.get("message") or str(error_obj)) if isinstance(error_obj, dict) else str(error_obj)
+        detail = f"{err_msg} ({err_type})" if err_type else err_msg
+        low = err_msg.casefold()
+        if err_type == "PublicLinkCreditError" or any(
+                x in low for x in ("not available", "no longer available", "expired", "not found", "closed")):
+            raise Unavailable("FATdrop: " + detail)
+        raise ContractReview("FATdrop error: " + detail)
+    commits = payload_data.get("bootstrap_store_commits")
+    commits = commits if isinstance(commits, list) else []
     identity, promo = None, None
     for item in commits:
         if not isinstance(item, dict):
@@ -154,6 +172,8 @@ def parse_release(data, recipient_name=None):
     fields = data.get("feedback_required_fields")
     if not isinstance(fields, int) or fields < 0:
         raise ContractReview("FATdrop feedback requirement schema changed")
+    # FATdrop's recipient frontend (fix_required_fields) strips public-link bits when public_link is false.
+    fields &= ~(PUBLIC_LINK_EMAIL | PUBLIC_LINK_NAME)
     local_label = data.get("LabelLocal") or album.get("label_local") or {}
     label = local_label.get("name") if isinstance(local_label, dict) else None
     label = label or album.get("label")
@@ -214,6 +234,7 @@ class Fatdrop:
         self.session = session if session is not None else requests.Session(impersonate="chrome124")
         path = store.root / "fatdrop-session.dpapi"
         self.identity = None
+        self.recipient_name = None
         if path.exists():
             saved = read_protected_json(path)
             self.identity = saved.get("identity")
@@ -300,6 +321,26 @@ class Fatdrop:
                          pagination="offset/count verified", requests=self.calls)
         return {"campaigns": total, "complete": True, "calls": self.calls}
 
+    def _recipient_name(self):
+        if self.recipient_name:
+            return self.recipient_name
+        response = self.request("GET", BASE)
+        try:
+            if response.status_code in (401, 403):
+                raise LoginRequired("FATdrop session requires renewed authentication")
+            if response.status_code != 200:
+                raise RuntimeError(f"FATdrop recipient page HTTP {response.status_code}")
+            address, _ = inspect_page(response.text)
+            if address != ACCOUNT:
+                raise LoginRequired("FATdrop recipient page has no verified configured-mailbox identity")
+            name = next((c["payload"].get("name") for c in bootstrap_commits(response.text)
+                         if isinstance(c, dict) and c.get("type") == "recipient/boot"
+                         and isinstance(c.get("payload"), dict) and c["payload"].get("name")), None)
+        finally:
+            response.close()
+        self.recipient_name = name.strip() if isinstance(name, str) and name.strip() else None
+        return self.recipient_name
+
     def snapshot(self, source_id, refresh=False):
         row = self.store.db.execute("SELECT * FROM sources WHERE id=? AND platform='fatdrop'", (source_id,)).fetchone()
         link = self.store.source_url(source_id) if row else ""
@@ -316,6 +357,9 @@ class Fatdrop:
             if self.identity != ACCOUNT:
                 raise LoginRequired("FATdrop session is not verified for the configured recipient mailbox")
             data = self.json_get(BASE + "promos/" + identity[1] + "?beta=1&basic=1&dmo=1")
+            if isinstance(data, dict) and isinstance(data.get("feedback_required_fields"), int) and (
+                    data["feedback_required_fields"] & NAME):
+                recipient_name = self._recipient_name()
         else:
             response = self.request("GET", link)
             try:
@@ -329,13 +373,16 @@ class Fatdrop:
                 recipient_name = next((c["payload"].get("name") for c in bootstrap_commits(response.text)
                                        if isinstance(c, dict) and c.get("type") == "recipient/boot"
                                        and isinstance(c.get("payload"), dict)), None)
+                if isinstance(recipient_name, str) and recipient_name.strip():
+                    recipient_name = recipient_name.strip()
+                    self.recipient_name = recipient_name
                 if address != ACCOUNT:
                     raise LoginRequired("FATdrop recipient page has no verified configured-mailbox identity")
                 if data is None:
                     raise ContractReview("FATdrop recipient page did not provide its campaign bootstrap inventory")
             finally:
                 response.close()
-        release = parse_release(data, recipient_name if identity[0] == "email" else None)
+        release = parse_release(data, recipient_name)
         protect_json(path, release)
         self.store.event(source_id, "view", "inspected", platform="fatdrop", campaign=release["remote_id"],
                          tracks=len(release["tracks"]), review_tracks=len(release["review_tracks"]),
@@ -375,10 +422,10 @@ class Fatdrop:
         Generic thanks and 4 stars out of 5, never a negative reaction. Fields this adapter cannot fill (public-link
         name or email, a name when the account has none) are refused before any request.
         """
-        fields = release.get("feedback_required_fields") or 0
+        fields = (release.get("feedback_required_fields") or 0) & ~(PUBLIC_LINK_EMAIL | PUBLIC_LINK_NAME)
         url = self.feedback_url(source_id, release.get("feedback_key"))
         problem = None
-        if fields & (PUBLIC_LINK_EMAIL | PUBLIC_LINK_NAME) or fields >= 64:
+        if fields >= 64:
             problem = "FATdrop asks for feedback fields this adapter does not fill"
         elif fields & NAME and not release.get("recipient_name"):
             problem = "FATdrop wants a recipient name that this release snapshot does not confirm"
@@ -397,6 +444,8 @@ class Fatdrop:
         stars = max(1, min(5, round(row["rating"] / 2)))  # stored on the 10 scale, FATdrop takes whole stars of 5
         body = {"comment": row["comment"], "favourite": int(favourite["track_id"]) if fields & FAVOURITE else None,
                 "rating": stars}
+        if fields & NAME:
+            body["name"] = release["recipient_name"]
         self.store.db.execute("UPDATE feedback SET status='submitting' WHERE source_id=?", (source_id,))
         self.store.db.commit()
         self.store.event(source_id, "feedback", "intent", platform="fatdrop", rating=stars, scale="5 stars",
@@ -470,7 +519,7 @@ class Fatdrop:
     def campaigns(self, max_age_days=30):
         """Recipient links inside the window, one per known campaign id; login and footer links are left out."""
         best, loose = {}, []
-        for row in self.store.db.execute("SELECT id,remote_id FROM sources WHERE platform='fatdrop' ORDER BY discovered_at,id"):
+        for row in self.store.db.execute("SELECT id,remote_id FROM sources WHERE platform='fatdrop' ORDER BY discovered_at,id").fetchall():
             link = recipient_link(self.store.source_url(row[0]))
             age = self.offer_age(row[0]) if link else None
             if age is None or age > max_age_days:

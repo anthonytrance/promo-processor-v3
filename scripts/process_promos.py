@@ -716,6 +716,35 @@ def write_tags(filepath: str, info: dict) -> list:
             # TypeError on freshly created AIFF ID3 chunks
             audio.save()
 
+        elif ext == ".flac":
+            # 2026-11-30: FLAC has Vorbis comments, not ID3. The ID3 branch below failed on delall() and the label
+            # never reached a delivered FLAC (Max Freedom "Adrenaline"). read_existing_tags/verify_tags read these keys.
+            from mutagen.flac import FLAC
+            audio = FLAC(filepath)
+            if audio.tags is None:
+                audio.add_tags()
+            for key in ("comment", "description", "lyrics", "unsyncedlyrics", "encoder", "handler_name", "genre"):
+                if key not in audio.tags:
+                    continue
+                value = "".join(audio.tags[key]).strip().lower()
+                if (key in ("comment", "encoder", "handler_name")
+                        or (key == "genre" and value in ("", "other", "unknown", "none"))
+                        or not value):
+                    del audio.tags[key]
+            artist, title, label = info.get("artist", ""), info.get("title", ""), info.get("label", "")
+            if title:
+                audio.tags["title"] = [apply_typo_corrections(title)]
+            if artist:
+                audio.tags["artist"] = [artist]
+                audio.tags["albumartist"] = [artist]
+            if label and not label.startswith("UNKNOWN:"):
+                for key in ("organization", "label", "publisher", "grouping"):
+                    audio.tags[key] = [label]
+            talb_val = clean_talb(info)
+            if talb_val:
+                audio.tags["album"] = [talb_val]
+            audio.save()
+
         else:
             # MP3 and other formats: use MutagenFile as before
             mf = MutagenFile(filepath)

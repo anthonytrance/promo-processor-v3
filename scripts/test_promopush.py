@@ -90,6 +90,12 @@ class AdapterTests(unittest.TestCase):
                 self.adapter.unlock(other, release)
         post.assert_not_called()
 
+        html_err = self.store.add_source("promopush", "HtmlErr", LINK.replace("a1b2c3d4", "cccccccc"))
+        with mock.patch.object(self.adapter.session, "post", return_value=mock.Mock(status_code=200, text="<html>Error</html>")):
+            with self.assertRaisesRegex(RuntimeError, "without confirmation"):
+                self.adapter.unlock(html_err, release)
+        self.assertEqual(self.store.db.execute("SELECT status FROM feedback WHERE source_id=?", (html_err,)).fetchone()[0], "submitting")
+
     def test_download_refuses_a_page_instead_of_audio(self):
         sid = self.store.add_source("promopush", "Own The Night", LINK)
         page = mock.Mock(status_code=200, headers={"Content-Type": "text/html"})

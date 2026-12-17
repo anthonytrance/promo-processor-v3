@@ -18,6 +18,7 @@ from curl_cffi import requests
 from promo_automation import Store, now
 from promo_cloud import FEEDBACK_CLOSERS, FEEDBACK_OPENERS, protect_json, read_protected_json
 from promo_mail import discover, newest_offer_age
+from promo_outcomes import ReleaseUnavailable
 from promo_pipeline import LibraryIndex, collect_release, write_stream
 
 BASE = "https://app.needlepool.com"
@@ -52,10 +53,23 @@ def recipient_link(url):
     return ("campaign", match.group(1)) if match else None
 
 
+def _collect_campaign_props(node, found):
+    if isinstance(node, dict):
+        if isinstance(node.get("campaignId"), str) and isinstance(node.get("tracks"), list):
+            found.append(node)
+            return
+        for value in node.values():
+            _collect_campaign_props(value, found)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_campaign_props(item, found)
+
+
 def flight_props(html):
     """Decode JSON data from Next's Flight records, without executing scripts."""
+    soup = BeautifulSoup(html, "html.parser")
     decoder, parts = json.JSONDecoder(), []
-    for script in BeautifulSoup(html, "html.parser").select("script"):
+    for script in soup.select("script"):
         content = script.string or script.get_text()
         for match in re.finditer(r"self\.__next_f\.push\(", content):
             try:
@@ -65,16 +79,18 @@ def flight_props(html):
             if isinstance(value, list) and len(value) > 1 and value[0] == 1 and isinstance(value[1], str):
                 parts.append(value[1])
     payload, found = "".join(parts), []
-    # Decode only object starts whose immediate field is campaignId. This is the
-    # component's explicit JSON props object, not arbitrary artist text or script.
-    for match in re.finditer(r'\{\s*"campaignId"\s*:', payload):
+    # Walk parsed Next.js Flight record values (e.g. "e:[...]") instead of assuming
+    # "campaignId" is the first key in the props object (fields like "listenLink" can precede it).
+    for match in re.finditer(r"(?:^|\n)[0-9a-zA-Z]+:", payload):
         try:
-            value, _ = decoder.raw_decode(payload[match.start():])
+            value, _ = decoder.raw_decode(payload, match.end())
         except ValueError:
             continue
-        if isinstance(value, dict) and isinstance(value.get("tracks"), list):
-            found.append(value)
+        _collect_campaign_props(value, found)
     if len(found) != 1:
+        visible = soup.get_text(" ", strip=True).replace("\u2019", "'").casefold()
+        if "the audio for this release isn't available yet" in visible or "audio for this release is not available" in visible:
+            raise ReleaseUnavailable("NeedlePool: audio for this release is not available yet")
         raise RuntimeError("NeedlePool campaign metadata schema changed or recipient access expired")
     return found[0]
 
@@ -220,26 +236,47 @@ class Needlepool:
     def release(self, source_id):
         return normalize_release(self.snapshot(source_id))
 
+    def _try_magic_links(self):
+        """Try recent unopened auth-magic links newest-first to establish or renew the recipient session."""
+        candidates = []
+        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)).fetchall():
+            if (self.store.root / f"needlepool-{sid}.dpapi").exists():
+                continue  # already inspected once; its one-use auth-magic token is spent
+            target = recipient_link(self.store.source_url(sid))
+            age = newest_offer_age(self.store, sid)
+            if target and target[0] == "magic" and age is not None and age <= 30:
+                candidates.append((age, sid))
+        for _, sid in sorted(candidates):
+            try:
+                self.snapshot(sid)
+                return True
+            except AccessRequired:
+                continue
+            except ReleaseUnavailable:
+                if self.session.cookies:
+                    return True
+                continue
+        return False
+
     def discover_catalogue(self):
         if not self.session_path.exists():
             # Latest mail first, because older one-use links may already have been consumed.
-            candidates = []
-            for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform=?", (self.platform,)):
-                target = recipient_link(self.store.source_url(sid))
-                age = newest_offer_age(self.store, sid)
-                if target and target[0] == "magic" and age is not None and age <= 30:
-                    candidates.append((age, sid))
-            for _, sid in sorted(candidates):
-                try:
-                    self.snapshot(sid)
-                    break
-                except AccessRequired:
-                    continue
+            self._try_magic_links()
         if not self.session_path.exists():
             raise AccessRequired("NeedlePool has no valid saved session and no unused auth-magic link; a fresh recipient sign-in is required")
         self.store.event(None, "catalogue", "intent", platform=self.platform, platform_effect="read recipient catalogue only")
         self.store.sync_logs()
         response = self._request("GET", "/portal?view=dj")
+        if response.status_code in REDIRECTS | {401, 403}:
+            # 2026-11-30: an expired saved session previously blocked forever even when a newer unused
+            # auth-magic mail had arrived. Try unopened recent magic links once before reporting expiry.
+            status = response.status_code
+            response.close()
+            self.session.cookies.clear()
+            if self._try_magic_links():
+                response = self._request("GET", "/portal?view=dj")
+            else:
+                raise AccessRequired(f"NeedlePool catalogue HTTP {status}; session needs refresh")
         try:
             if response.status_code != 200:
                 raise AccessRequired(f"NeedlePool catalogue HTTP {response.status_code}; session needs refresh")
@@ -364,7 +401,7 @@ class Needlepool:
     def campaigns(self, max_age_days=30):
         # Only canonical catalogue rows; old auth links and consent/register noise are never collected twice.
         candidates = []
-        for row in self.store.db.execute("SELECT id,metadata FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)):
+        for row in self.store.db.execute("SELECT id,metadata FROM sources WHERE platform=? ORDER BY discovered_at,id", (self.platform,)).fetchall():
             target = recipient_link(self.store.source_url(row["id"]))
             age = newest_offer_age(self.store, row["id"])
             if age is None:

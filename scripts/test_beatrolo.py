@@ -43,6 +43,7 @@ class BeatRoloTests(unittest.TestCase):
                         patch.object(socket, "create_connection", side_effect=AssertionError("Live sockets forbidden")),
                         patch.object(socket.socket, "connect", side_effect=AssertionError("Live sockets forbidden")),
                         patch.object(beatrolo, "ACCOUNT", "recipient@example.test"),
+                        patch.object(beatrolo.keyring, "get_password", return_value=None),
                         patch.object(beatrolo, "protect_json", side_effect=lambda p, d: Path(p).write_text(json.dumps(d), encoding="utf-8")),
                         patch.object(beatrolo, "read_protected_json", side_effect=lambda p: json.loads(Path(p).read_text(encoding="utf-8")))]
         for item in self.patches:
@@ -233,6 +234,48 @@ class BeatRoloTests(unittest.TestCase):
         result = self.adapter.discover_catalogue()
         self.assertFalse(result["available"])
         self.adapter.session.request.assert_not_called()
+
+    def test_catalogue_renews_expired_session_from_keyring(self):
+        self.adapter.session_path.write_text('{"cookies": {}}', encoding="utf-8")
+        self.adapter._request = Mock(side_effect=[
+            Response(status=401),
+            Response(status=200),
+            Response([{"publicToken": "fixture", "recipientToken": "fresh-fixture",
+                       "episodeTitle": "Fixture Song", "sentAt": "2099-01-01T00:00:00Z"}]),
+        ])
+        with patch.object(beatrolo.keyring, "get_password", return_value="not-a-real-password"):
+            result = self.adapter.discover_catalogue()
+        self.assertTrue(result["available"])
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(self.adapter._request.call_args_list[1].args[:2], ("POST", "/api/portal/login"))
+
+    def test_catalogue_handles_concurrent_wal_writer_without_snapshot_lock(self):
+        other = Store(self.root)
+        try:
+            self.adapter.session_path.write_text("{}", encoding="utf-8")
+            # Interleave a commit on a second connection while discover_catalogue scans existing sources.
+            orig_url = self.store.source_url
+            wrote = False
+            def interleaved_url(sid):
+                nonlocal wrote
+                if not wrote:
+                    wrote = True
+                    other.event(None, "update", "concurrent_lane_write")
+                return orig_url(sid)
+            self.adapter._request = Mock(return_value=Response([{"publicToken": "fixture", "recipientToken": "fresh-fixture",
+                                                               "episodeTitle": "Fixture Song", "sentAt": "2099-01-01T00:00:00Z"}]))
+            with patch.object(self.store, "source_url", side_effect=interleaved_url):
+                result = self.adapter.discover_catalogue()
+            self.assertEqual(result["sources"], [self.sid])
+            self.assertEqual(self.store.db.execute("SELECT remote_id FROM sources WHERE id=?", (self.sid,)).fetchone()[0], "fixture")
+        finally:
+            other.db.close()
+
+    def test_catalogue_401_without_keyring_raises_login_required(self):
+        self.adapter.session_path.write_text('{"cookies": {}}', encoding="utf-8")
+        self.adapter._request = Mock(return_value=Response(status=401))
+        with self.assertRaises(beatrolo.LoginRequired):
+            self.adapter.discover_catalogue()
 
 
 if __name__ == "__main__":

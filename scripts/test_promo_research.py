@@ -393,6 +393,49 @@ class FixTests(unittest.TestCase):
             self.assertIn(("delete", remote.path_lower), client.calls)
             store.db.close()
 
+    def test_discard_excluded_saves_label_and_releases_claim(self):
+        from promo_automation import HOLD, Store
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(root)
+            try:
+                store.sync_logs = mock.Mock()
+                sid = store.add_source("disco", "Fixture", "https://fixture.example/p/1")
+                key = "mix:" + pipeline.mix_key("Fixture Artist - Fixture Track (Extended Mix)")
+                store.claim(key, sid, "Fixture Artist - Fixture Track (Extended Mix)", "AIFF")
+                client = FakeClient({})
+                research.discard_excluded(store, client, HOLD + "/fixture.aiff", key, sid,
+                                          "Fixture Artist - Fixture Track (Extended Mix)",
+                                          "excluded label: Excluded Label", label="Excluded Label")
+                asset = store.asset(key)
+                self.assertEqual(asset["stage"], "excluded_label")
+                meta = json.loads(asset["metadata"])
+                self.assertEqual(meta["label"], "Excluded Label")
+                self.assertEqual(meta["excluded"], "excluded label: Excluded Label")
+                self.assertIsNone(store.db.execute("SELECT 1 FROM claims WHERE asset_key=?", (key,)).fetchone())
+                adapter = mock.Mock(platform="disco")
+                adapter.extension.return_value = ".aiff"
+                adapter.download.side_effect = RuntimeError("claimed-ok")
+                adapter.release.side_effect = lambda _: {"title": "Fixture", "label": None, "gated": False, "tracks": [{
+                    "name": "Fixture Artist - Fixture Track (Extended Mix)", "label": None,
+                    "files": [{"id": "1", "type": "aiff"}]}]}
+                library = mock.Mock()
+                library.matches.return_value = []
+                with mock.patch("promo_pipeline.load_exclusions",
+                                return_value={"labels": {pipeline.normalized("Excluded Label")}, "artists": set(), "title_words": set()}):
+                    plan = pipeline.collect_release(store, adapter, sid, library, dry_run=True)
+                self.assertEqual(plan["tracks"][0]["action"], "excluded")
+                # If the label is later removed from exclusions, live collection reopens and claims cleanly (no claim_denied).
+                with mock.patch("promo_pipeline.load_exclusions",
+                                return_value={"labels": set(), "artists": set(), "title_words": set()}), \
+                        mock.patch.object(pipeline, "STAGING", Path(root) / "staging"):
+                    plan2 = pipeline.collect_release(store, adapter, sid, library, dry_run=True)
+                    self.assertEqual(plan2["tracks"][0]["action"], "download")
+                    with self.assertRaisesRegex(RuntimeError, "claimed-ok"):
+                        pipeline.collect_release(store, adapter, sid, library, dry_run=False)
+                adapter.download.assert_called_once()
+            finally:
+                store.db.close()
+
 
 class RemoteTagTests(unittest.TestCase):
     def test_aiff_tags_are_read_from_byte_ranges(self):

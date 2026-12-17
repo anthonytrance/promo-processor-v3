@@ -14,6 +14,7 @@ ALLSENSE,Allsense Recordings
 ALLSTARS,Beyond All The Stars Recordings
 AMSTR,Amsterdam Trance Records
 AP,Audio Paak
+APM,Apogee Music
 AR,Azima Records
 ARMAS,Armada Music
 ARMD,Armind
@@ -41,6 +42,7 @@ DARK,Suanda Dark
 DC,Drumcode
 DEF,Defcon Recordings
 DLNA,DAYS like NIGHTS
+DR,Dualis Records
 DSCTC,the Discoteca
 EAST,Easteria
 EDMA,EDMA
@@ -49,6 +51,7 @@ ELEVATE,Magic Island Elevate
 ENCOLOR,Colorize (Enhanced)
 END,Endlessky Uplifting
 ERA,ERA
+ETCETCD,etcetc
 FGA,FGA
 FLASH,Flashover Recordings
 FML,Futurising Music
@@ -56,6 +59,9 @@ FO140R,Full On 140 Records
 FS,Future Sequence
 FSOE,FSOE
 FYH,Find Your Harmony
+GALL,Gallant Records
+GH,GOING HARD (C)
+GLX,Galaxia Music
 HER,High Emotions Recordings
 HPR,Hypersia Records
 HS,Hood Stories Records
@@ -69,31 +75,40 @@ ITPF,Interplay Flow
 ITPG,Interplay Global
 ITPS,Interplay Soul
 ITPU,Interplay Unity
+ITR,iTRUST
 JADU,Jadu Dala
+JDR,Juiced Digital Recordings
 KNT,Kantara Records
 KR,Kearnage Recordings
+KURAI,Kurai Records
 LAR,Last Arrival Records
 LKR,Lost Kommunication Records
 LSR,LAST STATE Records
 MBNDS,My Bounds
 MCD,MixCult Digital
+MD,Modes Diffusion Records
 MELODY,Your Melodies
 MEMA,Melodic Matters
 MF,Mara Frequency
 MFORCE,Monster Force
+ML,Monkey League
+MMRD,Mental Madness Records
 MMSSH,m.MESSIAH
 MOLSO,Molekular Sounds
 MONDEEP,Monster Deep
 NHW,Nahawand Recordings
 NR,No Remorse
+NXY,Noixy Records
 ONT,Ontourage Music
 OSE,Our Shared Emotions
 OUT,Outburst Records
 PATR,Patronus Records
 PCMD,MixCult Digital
+PER,Pure Emotion Records
 PHAT,Phatbull Records
 PHNTS,PHANTASIA
 PIR,Polar Impact Records
+PLTL,Polyptych Limited
 PROG,Suanda Progressive
 PTC,Phatclub
 PTE,Phatclub
@@ -103,8 +118,11 @@ RA,Reaching Altitude
 RAMBLA,RAMBLA Records
 REVERIE,Reverie Sounds
 REVR,Revealed Recordings
+RGEN,Regenerate Records
 RM,Suanda Music
+RRR,Reason II Rise: REALMS
 RRRNEW,RockRiverRecords
+RRU,Reason II Rise: UPLIFT
 RSNT,RSNT
 RSNTV,RSNT
 SDM,Serendipity Muzik
@@ -122,12 +140,15 @@ SYC,Synth Collective
 TCR,Technoclub Retro
 TF,Tranceformer
 TM,Trancemission
+TML,Tomorrowland Music
 TNV,Terranova
 TRUE,Suanda True
 TTR,That's Trance
 TZR,TranZone Recordings
+UNK,Unkonscious Recordings
 UPLIFT,Uplift Recordings
 VAN,VANDIT Records
+VANALT,Vandit Alternative
 VAU,Vibrate Audio
 VOICE,Suanda Voice
 VOOH,Voice Of Our Hearts
@@ -135,6 +156,7 @@ VZ,Vizia Recordings
 WAO,Who's Afraid Of 138?!
 WAO138,WAO138
 WDS,We Don't Speak
+WDYD,Why Don't You Dance?
 WJR,Wise Jester Records
 WLT,We Love Trance Records
 WPR,Wh0 Plays

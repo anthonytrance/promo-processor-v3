@@ -98,6 +98,10 @@ class PromoCloud:
         if not self.token:
             raise RuntimeError("No verified Fusion session; run login once")
         rows = self.api("/api2/TargetedPromotion/CheckFusionPromos/", FusionToken=self.token)
+        if rows is None:
+            # 2026-11-30: with every promo already opened the API answers JSON null, not []. Verified right after a
+            # fresh accepted login, so this is an empty list; mailed offers are still checked separately.
+            rows = []
         if not isinstance(rows, list):
             raise RuntimeError("Unexpected catalogue schema")
         seen = set()

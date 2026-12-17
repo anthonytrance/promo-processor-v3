@@ -2,6 +2,7 @@ import json
 import socket
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,9 @@ from promo_pipeline import GateRequired, collect_release
 
 
 CAMPAIGN = "11111111-1111-4111-8111-111111111111"
+RECENT_DATE = (datetime.now(timezone.utc) - timedelta(days=5)).replace(hour=0, minute=0, second=0, microsecond=0)
+RECENT_ISO = RECENT_DATE.isoformat()
+RECENT_US = f"{RECENT_DATE.month}/{RECENT_DATE.day}/{RECENT_DATE.year}"
 
 
 def props():
@@ -28,7 +32,7 @@ def html(data=None):
 
 def catalogue(count=1):
     return f'''<h1>Releases sent to you ({count})</h1><a href="/portal/campaign/{CAMPAIGN}">
-    <div><p>Fixture Artist</p><p>Fixture Song</p><span>10/20/2026</span><p>WAV MP3</p></div></a>'''
+    <div><p>Fixture Artist</p><p>Fixture Song</p><span>{RECENT_US}</span><p>WAV MP3</p></div></a>'''
 
 
 class Response:
@@ -59,7 +63,7 @@ class NeedlepoolTests(unittest.TestCase):
             item.start()
         self.store = Store(self.root)
         self.sid = self.store.add_source("needlepool", "Fixture", needlepool.BASE + "/portal/campaign/" + CAMPAIGN,
-                                        remote_id=CAMPAIGN, offered_at="2026-10-20T00:00:00+00:00")
+                                        remote_id=CAMPAIGN, offered_at=RECENT_ISO)
         self.adapter = needlepool.Needlepool(self.store)
         self.adapter.session.request.side_effect = AssertionError("Unstubbed HTTP forbidden")
 
@@ -94,6 +98,16 @@ class NeedlepoolTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "schema"):
             needlepool.flight_props(html() + html())
 
+    def test_flight_props_decodes_when_other_keys_precede_campaign_id(self):
+        reordered = {"listenLink": None, **props()}
+        self.assertEqual(needlepool.flight_props(html(reordered)), reordered)
+
+    def test_unavailable_audio_page_raises_release_unavailable(self):
+        from promo_outcomes import ReleaseUnavailable
+        page = "<html><body><div>The audio for this release isn\u2019t available yet.</div></body></html>"
+        with self.assertRaises(ReleaseUnavailable):
+            needlepool.flight_props(page)
+
     def test_normalize_preserves_mixes_lengths_formats(self):
         data = props(); data["tracks"].append({"id": "remix-fixture", "title": "Fixture Song (Other Remix)",
                                               "duration_sec": 440, "has_wav": False, "has_mp3": True})
@@ -115,7 +129,7 @@ class NeedlepoolTests(unittest.TestCase):
     def test_catalogue_count_and_dates(self):
         card = needlepool.catalogue_cards(catalogue())[0]
         self.assertEqual(card["campaign_id"], CAMPAIGN)
-        self.assertEqual(card["offered_at"], "2026-10-20T00:00:00+00:00")
+        self.assertEqual(card["offered_at"], RECENT_ISO)
         with self.assertRaisesRegex(RuntimeError, "count"):
             needlepool.catalogue_cards(catalogue(2))
 
@@ -179,6 +193,31 @@ class NeedlepoolTests(unittest.TestCase):
         result = self.adapter.discover_catalogue()
         self.assertEqual(result["sources"], [self.sid])
         self.assertEqual(self.adapter.campaigns(), [self.sid])
+
+    def test_expired_catalogue_session_refreshes_from_unopened_magic_link(self):
+        self.adapter.session_path.write_text('{"cookies": {"np_portal": "stale"}}', encoding="utf-8")
+        spent = self.store.add_source("needlepool", "Spent magic", needlepool.BASE + needlepool.AUTH + "?t=spent")
+        (self.root / f"needlepool-{spent}.dpapi").write_text(json.dumps(props()), encoding="utf-8")
+        fresh = self.store.add_source("needlepool", "Fresh magic", needlepool.BASE + needlepool.AUTH + "?t=fresh")
+        self.adapter._request = Mock(side_effect=[
+            Response(status=307, headers={"Location": "/link"}),  # stale catalogue session
+            Response(status=302, headers={"Location": "/portal/campaign/" + CAMPAIGN}),  # fresh auth-magic
+            Response(text=html()),  # campaign page
+            Response(text=catalogue()),  # retried catalogue succeeds
+        ])
+        with patch.object(needlepool, "newest_offer_age", return_value=2.0):
+            result = self.adapter.discover_catalogue()
+        self.assertEqual(result["sources"], [self.sid])
+        # Spent cached magic link was never called; fresh magic link established a new session.
+        called_urls = [c.args[1] for c in self.adapter._request.call_args_list]
+        self.assertFalse(any("t=spent" in u for u in called_urls))
+        self.assertTrue(any("t=fresh" in u for u in called_urls))
+
+    def test_expired_catalogue_session_without_unused_magic_raises(self):
+        self.adapter.session_path.write_text('{"cookies": {"np_portal": "stale"}}', encoding="utf-8")
+        self.adapter._request = Mock(return_value=Response(status=307, headers={"Location": "/link"}))
+        with self.assertRaises(needlepool.AccessRequired):
+            self.adapter.discover_catalogue()
 
     def test_feedback_once_without_planned_use_or_decline(self):
         self.adapter.snapshot = Mock(return_value=props())

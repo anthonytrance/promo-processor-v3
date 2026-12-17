@@ -31,8 +31,10 @@ class DoctorTest(unittest.TestCase):
                 mock.patch.object(promo_doctor.keyring, "get_password",
                                   side_effect=lambda service, key: "x" if key.startswith("promobox:") else None):
             (Path(folder) / "soundcloud-session.dpapi").write_bytes(b"")
+            (Path(folder) / "fatdrop-session.dpapi").write_bytes(b"")
             saved = {name: ok for name, ok, _ in promo_doctor.platform_logins()}
-        self.assertEqual(saved, {"Promo Cloud": False, "PromoBox": True, "Inflyte": False, "SoundCloud": True})
+        self.assertEqual(saved, {"Promo Cloud": False, "PromoBox": True, "BeatRolo": False, "Inflyte": False,
+                                 "SoundCloud": True, "FATdrop": True, "NeedlePool": False})
 
     def test_unknown_save_command_is_refused(self):
         with self.assertRaises(SystemExit):

@@ -38,6 +38,7 @@ DOMAINS = {
     "google-drive": ("drive.google.com",), "onedrive": ("1drv.ms", "onedrive.live.com"),
     "pcloud": ("pcloud.link", "pcloud.com"), "wetransfer": ("we.tl", "wetransfer.com"),
     "rsnt": ("rsnt.fi",),
+    "r2r": ("reason-ii-rise-artist-portal.vercel.app",),
     "label-portal": ("promo.progressivevibesmusic.com", "promo.nyxcreativestudio.com",
                      "promo.blackhandmusic.net", "music.biginstrumental.com", "promote-it.cc"),
 }
@@ -57,7 +58,7 @@ NOISE_HOSTS = ("list-manage.com", "mailchi.mp", "mailchimp.com", "mailchimpapp.c
                "itunes.apple.com", "music.apple.com", "play.google.com", "beatport.com", "songstats.com",
                "facebook.com", "instagram.com", "twitter.com", "x.com", "youtube.com", "youtu.be", "tiktok.com",
                "spotify.com", "linktr.ee", "google.com", "apple.com", "disco-tracking.net", "resend-clicks-a.com",
-               "links.send.needlepool.net", "trckln.com", "ffm.to", "found.ee", "amazon.com", "deezer.com", "distrokid.com",
+               "links.send.needlepool.net", "trckln.com", "ffm.to", "found.ee", "lnk.to", "amazon.com", "deezer.com", "distrokid.com",
                "vk.com", "1001tracklists.com")
 # Public link shorteners. 2026-11-26: a private SoundCloud promo behind bit.ly sat in "links needing investigation".
 SHORTENERS = ("bit.ly", "bitly.com", "tinyurl.com", "t.ly", "is.gd", "cutt.ly", "rebrand.ly", "shorturl.at", "s.disco.ac")
@@ -93,6 +94,101 @@ def expand_short_links(links, cache=None):
         target = resolve_short_link(url, cache) if _within(host_of(url), SHORTENERS) else None
         expanded.add(target or url)
     return expanded
+
+
+# Mail click trackers whose target can be read without opening it. 2026-11-30: Revealed (YAMM), Pure Emotion,
+# Tecnomind, Galaxia, Futurising (Brevo), Sunwaves (Mailchimp), Addictive Sounds (Disco tracker) and others sent
+# Dropbox, Drive, Disco and Label Engine promos only through these, and none was ever collected.
+TRACKER_HOSTS = ("sendibm1.com", "sendibm3.com", "sp1-brevo.net", "list-manage.com", "yamm-track.appspot.com",
+                 "clicks.mlsend.com", "rs6.net", "disco-tracking.net")
+# Footer actions: never requested, even at the tracker. Matched on the link and on its anchor text.
+FOOTER = re.compile(r"unsub|opt.?out|preference|manage.*subscription|update.*profile|view.*(?:browser|online)|"
+                    r"/mk/un/|/mk/mr/|/tracking/|forward|referral|abuse|report", re.I)
+MAX_TRACKER_LINKS = 30
+
+
+def is_tracker(host):
+    return _within(host, TRACKER_HOSTS) or host.endswith("-dot-yamm-track.appspot.com")
+
+
+def _tracker_target(url):
+    """Where a click tracker points: Location header, Brevo's meta refresh, or Disco's encoded url parameter.
+
+    The tracker is asked once without following; the destination itself is never opened."""
+    parsed = urlsplit(url)
+    if _within(parsed.hostname or "", ("disco-tracking.net",)):
+        import base64
+        value = (parse_qs(parsed.query).get("url") or [""])[0]
+        try:
+            target = base64.b32decode(value.upper() + "=" * (-len(value) % 8)).decode()
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return clean_link(target) if target.startswith("https://") else None
+    try:
+        response = requests.get(url, allow_redirects=False, timeout=20, impersonate="chrome")
+    except Exception:
+        return None
+    try:
+        location = response.headers.get("location") or ""
+        if not location and response.status_code == 200 and len(response.text) < 8000:
+            found = re.search(r'http-equiv="refresh"\s+content="[^;"]*;\s*(?:url=)?([^"]+)"', response.text, re.I)
+            location = html.unescape(found.group(1)) if found else ""
+    finally:
+        response.close()
+    return clean_link(location) if location.startswith("https://") else None
+
+
+def expand_tracker_links(links, footer=(), cache=None):
+    """Mail links with each readable tracker replaced by its target; footer actions and unreadable ones stay.
+
+    Disco's own campaign copy (view-campaign-email) is read for the recipient share links it carries."""
+    cache = {} if cache is None else cache
+    expanded, asked = set(), 0
+    for url in sorted(links):
+        offline = _within(host_of(url), ("disco-tracking.net",))  # decoded locally, no request
+        if not is_tracker(host_of(url)) or (url in footer and not offline) or FOOTER.search(url):
+            expanded.add(url)
+            continue
+        if url not in cache:
+            if not offline and asked >= MAX_TRACKER_LINKS:
+                expanded.add(url)
+                continue
+            if not offline:
+                asked += 1
+            cache[url] = _tracker_target(url)
+        target = cache[url]
+        if target and not FOOTER.search(target) and not is_tracker(host_of(target)):
+            expanded.add(target)
+        else:
+            expanded.add(url)
+    for url in list(expanded):
+        if _within(host_of(url), ("disco.ac",)) and "/view-campaign-email/" in urlsplit(url).path:
+            if url not in cache:
+                try:
+                    resp = requests.get(url, allow_redirects=False, timeout=20, impersonate="chrome")
+                    try:
+                        page = resp.text
+                    finally:
+                        resp.close()
+                    cache[url] = sorted(set(re.findall(
+                        r"https://[a-z0-9.-]*\.disco\.ac/(?:share-new|share|p|playlist-new)/[^\"'<>\s]+", html.unescape(page))))
+                except Exception:
+                    cache[url] = []
+            expanded.update(clean_link(u) for u in cache[url] or [])
+    return expanded
+
+
+def footer_links(message):
+    """Links whose anchor text is a mail footer action (unsubscribe, preferences, view online)."""
+    found = set()
+    for part in message.walk():
+        if part.get_content_type() != "text/html" or part.get_content_disposition() == "attachment":
+            continue
+        body = (part.get_payload(decode=True) or b"").decode(part.get_content_charset() or "utf-8", "replace")
+        for a in BeautifulSoup(body, "html.parser").select("a[href]"):
+            if FOOTER.search(a.get_text(" ", strip=True) or ""):
+                found.add(clean_link(a.get("href", "")))
+    return found
 
 
 PROMO_SUBJECT = re.compile(r"promo|premiere|exclusive|out now|remix|\bEP\b|single|release|support", re.I)
@@ -155,11 +251,13 @@ def route(url):
             return None
         if platform == "promo-cloud" and path != "/targetedpromo/view":
             return None
-        if platform == "disco" and not path.startswith(("/share-new/", "/p/", "/share/")):
+        if platform == "disco" and not path.startswith(("/share-new/", "/p/", "/share/", "/playlist-new/")):
             return None
         if platform == "needlepool" and path != "/.netlify/functions/auth-magic":
             return None
         if platform == "rsnt" and not re.fullmatch(r"/promos/access/\d+/\d+/[0-9a-f]{32,128}/?", path):
+            return None
+        if platform == "r2r" and not re.fullmatch(r"/promo-pool/access/[0-9a-f]{24,128}/?", path):
             return None
         if platform == "ctrl-promo" and not path.startswith("/view-promo/"):
             return None
@@ -200,11 +298,44 @@ def unwrap_google_redirect(url):
 
 
 def clean_link(url):
-    """Trailing sentence punctuation and the closing bracket of "(https://...)" in plain-text mail are not the link."""
+    """Trailing sentence punctuation, closing brackets, and glued text after an unmatched ')' are not part of the link."""
     url = html.unescape(url).strip()
+    # 2026-11-30: plain-text mails like "(https://soundcloud.com/label)YouTube" glue the next word onto an unmatched ')'.
+    for opener, closer in (("(", ")"), ("[", "]")):
+        depth = 0
+        for index, char in enumerate(url):
+            if char == opener:
+                depth += 1
+            elif char == closer:
+                depth -= 1
+                if depth < 0:
+                    url = url[:index]
+                    break
     while url and (url[-1] in ".,;:!'" or (url[-1] in ")]" and url.count(url[-1]) > url.count("([" [")]".index(url[-1])]))):
         url = url[:-1]
     return url
+
+
+def drop_truncated_dropbox_links(links):
+    """Drop line-wrapped Dropbox /scl/(fi|fo)/<id> copies missing rlkey when the full link with rlkey is in the same mail."""
+    full_ids = set()
+    for url in links:
+        parsed = urlsplit(url)
+        if _within(host_of(url), ("dropbox.com",)):
+            match = re.match(r"^/scl/(?:fi|fo)/([^/]+)/", parsed.path)
+            if match and "rlkey" in parse_qs(parsed.query):
+                full_ids.add(match.group(1))
+    if not full_ids:
+        return links
+    kept = set()
+    for url in links:
+        parsed = urlsplit(url)
+        if _within(host_of(url), ("dropbox.com",)):
+            match = re.match(r"^/scl/(?:fi|fo)/([^/]+)/", parsed.path)
+            if match and match.group(1) in full_ids and "rlkey" not in parse_qs(parsed.query):
+                continue
+        kept.add(url)
+    return kept
 
 
 JUNK_NAMES = ("Junk", "Spam", "Junk E-mail", "Junk Email", "Bulk Mail")
@@ -224,6 +355,7 @@ def discover(store, since="30d", platforms=None, folders=("INBOX",), sender_doma
     client = skill.imap_login(ACCOUNT)
     counts, examined, unadapted, unselected, unknown = Counter(), 0, {}, Counter(), []
     short_links = {}
+    tracker_links = {}
     try:
         folders = list(folders)
         junk = junk_folder(skill, client) if include_junk else None
@@ -294,6 +426,11 @@ def discover(store, since="30d", platforms=None, folders=("INBOX",), sender_doma
                     subject = skill.decode_str(message.get("Subject", ""))
                     sender = skill.decode_str(message.get("From", ""))
                     links = expand_short_links(links_from_message(message), short_links)
+                    if folder != junk and PROMO_SUBJECT.search(subject or ""):
+                        links = expand_tracker_links(links, footer_links(message), tracker_links)
+                        # 2026-11-30: trackers can point to shorteners (e.g. YAMM -> s.disco.ac -> playlist-new).
+                        links = expand_short_links(links, short_links)
+                    links = drop_truncated_dropbox_links(links)
                     # Junk is mostly real spam: only links to a known platform count there, unknown hosts are not reported.
                     report = None if folder == junk else unrecognised(links, subject, sender)
                     if report:
@@ -332,6 +469,7 @@ def discover(store, since="30d", platforms=None, folders=("INBOX",), sender_doma
     totals = dict(store.db.execute("SELECT platform,COUNT(*) FROM sources GROUP BY platform"))
     return {"messages_scanned": examined, "link_occurrences": dict(counts), "stored_sources": totals,
             "mail_read_only": True, "platform_requests": 0, "short_links_resolved": len(short_links),
+            "tracker_links_resolved": sum(1 for v in tracker_links.values() if v),
             "platforms_without_adapter": {p: {"mails": len(v["mails"]), "subjects": v["subjects"][:5]}
                                           for p, v in sorted(unadapted.items())},
             "implemented_platforms_not_selected": dict(unselected),

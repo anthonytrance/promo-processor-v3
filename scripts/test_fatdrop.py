@@ -61,6 +61,15 @@ class FatdropTests(unittest.TestCase):
                 platform.inspect_page(page)
         with self.assertRaises(platform.Unavailable):
             platform.inspect_page("<h1>This promo has expired</h1>")
+        err_page = ('<script>require("@/components/fatdrop/promo/errors/launcher").default('
+                    '{"bootstrap_store_commits": [], "error": {"message": "Sorry. That promo is not available.", '
+                    '"type": "PublicLinkCreditError"}});</script>')
+        with self.assertRaisesRegex(platform.Unavailable, "PublicLinkCreditError"):
+            platform.inspect_page(err_page)
+        other_err = ('<script>require("@/components/fatdrop/promo/errors/launcher").default('
+                     '{"bootstrap_store_commits": [], "error": {"message": "Unexpected state", "type": "OddError"}});</script>')
+        with self.assertRaisesRegex(platform.ContractReview, "OddError"):
+            platform.inspect_page(other_err)
         self.assertEqual(platform.inspect_page(bootstrap(promo=release_json()))[0], "test@example.invalid")
 
     def test_bootstrap_json_is_not_javascript_execution_or_repair(self):
@@ -228,8 +237,8 @@ class FatdropTests(unittest.TestCase):
         cases = []
         data = release_json(); data["feedback_required_fields"] = 8 | 1
         cases.append(platform.parse_release(data))  # name wanted, snapshot has no recipient name
-        data = release_json(); data["feedback_required_fields"] = 16
-        cases.append(platform.parse_release(data, "Synthetic DJ"))  # public-link email
+        data = release_json(); data["feedback_required_fields"] = 64
+        cases.append(platform.parse_release(data, "Synthetic DJ"))  # unknown future required-field bit
         data = release_json(); data.pop("k")
         cases.append(platform.parse_release(data, "Synthetic DJ"))  # no feedback key
         for release in cases:
@@ -238,6 +247,39 @@ class FatdropTests(unittest.TestCase):
             self.assertTrue(caught.exception.nothing_sent)
         self.adapter.session.request.assert_not_called()
         self.assertIsNone(self.store.db.execute("SELECT 1 FROM feedback").fetchone())
+
+    def test_private_recipient_strips_public_link_bits_and_sends_name_when_required(self):
+        # 40 = NAME (8) | PUBLIC_LINK_NAME (32); private link ignores public-link bits and sends recipient name.
+        data = release_json(); data["feedback_required_fields"] = 40
+        release = platform.parse_release(data, "Synthetic DJ")
+        self.assertEqual(release["feedback_required_fields"], platform.NAME)
+        self.assertTrue(release["gated"])
+        self.adapter.session.request.side_effect = None
+        self.adapter.session.request.return_value = mock.Mock(status_code=200, headers={}, text='{"ok": true}')
+        self.adapter.unlock(self.sid, release)
+        body = json.loads(self.adapter.session.request.call_args.kwargs["data"])
+        self.assertEqual(body["name"], "Synthetic DJ")
+        self.assertIsNone(body["favourite"])
+        # Public-link bits alone (16 | 32 = 48) on a private recipient link mean no required feedback fields.
+        data2 = release_json(); data2["feedback_required_fields"] = 48
+        release2 = platform.parse_release(data2, "Synthetic DJ")
+        self.assertEqual(release2["feedback_required_fields"], 0)
+        self.assertFalse(release2["gated"])
+
+    def test_campaign_snapshot_fetches_recipient_name_when_name_bit_required(self):
+        sid = self.store.add_source("fatdrop", "Campaign", "https://promos.fatdrop.co.uk/promo/123")
+        self.adapter.identity = platform.ACCOUNT
+        data = release_json(); data["feedback_required_fields"] = 40
+        boot = ('<script>require("recipient").default('
+                + json.dumps({"bootstrap_store_commits": [{"type": "recipient/boot", "payload": {"address": platform.ACCOUNT, "name": "Synthetic DJ"}}]})
+                + ');</script>')
+        self.adapter.session.request.side_effect = [
+            mock.Mock(status_code=200, headers={}, json=lambda: data, close=lambda: None),
+            mock.Mock(status_code=200, headers={}, text=boot, close=lambda: None),
+        ]
+        release = self.adapter.snapshot(sid, refresh=True)
+        self.assertEqual(release["feedback_required_fields"], platform.NAME)
+        self.assertEqual(release["recipient_name"], "Synthetic DJ")
 
     def test_unclear_feedback_answer_blocks_automatic_retry(self):
         release = platform.parse_release(release_json(), "Synthetic DJ")

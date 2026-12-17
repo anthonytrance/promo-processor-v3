@@ -198,12 +198,13 @@ class Promochoons:
         response = self.session.post(release["submit"], timeout=60, allow_redirects=False, data={
             "name": release["name"], "email": release["email"], "comments": row["comment"], "lets": "go",
             "campaign": release["campaign"], "client": release["client"]})
-        if response.status_code != 200:
-            self.store.event(source_id, "feedback", "uncertain", http=response.status_code, answer=response.text[:120])
-            raise RuntimeError(f"Promochoons feedback answered HTTP {response.status_code}; inspect before retrying")
+        body = (response.text or "").strip()
+        if response.status_code != 200 or re.search(r"\b(?:error|invalid|expired|required|failed)\b", body, re.I):
+            self.store.event(source_id, "feedback", "uncertain", http=response.status_code, answer=body[:120])
+            raise RuntimeError(f"Promochoons feedback answered HTTP {response.status_code} without clean acceptance; inspect before retrying")
         self.store.db.execute("UPDATE feedback SET status='submitted',submitted_at=? WHERE source_id=?", (now(), source_id))
         self.store.db.commit()
-        self.store.event(source_id, "feedback", "submitted", answer=re.sub(r"\s+", " ", response.text)[:120])
+        self.store.event(source_id, "feedback", "submitted", answer=re.sub(r"\s+", " ", body)[:120])
         self.store.sync_logs()
         # The unlock lives in this web session, not the link: keep its cookies so a retry needs no second feedback.
         protect_json(self.store.root / f"promochoons-session-{source_id}.dpapi", self.session.cookies.get_dict())

@@ -10,7 +10,7 @@ UNTRUSTED_LABELS = {"whoa!", "spin me pr", "khb music promotion", "tba", "tbc", 
                     "alikoto music consult", "exclusive promo", "promo cloud", "promoly", "inflyte", "ampsuite", "unknown", "n/a"}
 # Distributors name no imprint; a release that only names them is filed as 'Self Released'.
 DISTRIBUTORS = {"distrokid", "landr", "self-released", "igroovemusic", "igroove", "cd baby",
-                "tunecore", "amuse", "routenote", "ditto music", "ditto", "awal", "onerpm", "soundrop", "unitedmasters"}
+                "tunecore", "amuse", "routenote", "ditto music", "ditto", "awal", "onerpm", "soundrop", "unitedmasters", "too lost"}
 SELF_RELEASED = "Self Released"
 # Evidence schemes: public pages, the announcement mail (message id) or a known catalog prefix.
 EVIDENCE_SCHEMES = ("https", "mail", "catalog")

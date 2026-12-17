@@ -81,6 +81,16 @@ class IncrementalCacheTests(unittest.TestCase):
         altered["tracks"].clear()
         self.assertEqual(len(second.release(self.sid)["tracks"]), 1)
 
+    def test_saved_inventory_without_any_file_is_asked_again(self):
+        # 2026-11-30: Ampsuite "The Preacher" stayed cached without download controls and was never retried.
+        self.adapter.inventory["tracks"][0]["files"] = []
+        self.assertEqual(self.get()[1]["source"], "fresh")
+        self.adapter.inventory["tracks"][0]["files"] = [{"id": "1", "type": "wav"}]
+        _, metadata = self.get()
+        self.assertEqual(metadata["source"], "fresh")
+        self.assertEqual(self.adapter.snapshots, [True, True])
+        self.assertEqual(self.get()[1]["source"], "cache")
+
     def test_weekly_reuse_does_not_reset_the_original_age_or_repeat_pages(self):
         self.get()
         record = json.loads(self.record().read_text())

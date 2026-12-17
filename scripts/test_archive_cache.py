@@ -159,3 +159,26 @@ class ArchiveCacheTests(OfflineCase):
         with mock.patch.object(dbp, "shared_inventory", return_value={"name": "Promo", "files": [], "requests": 1}):
             dbp.DropboxPromos.snapshot(self.adapter, self.sid, refresh=True)
         self.assertNotIn(self.sid, self.adapter._prepared_archives)
+
+    def test_prepare_archive_resolves_noncanonical_store_root_like_extract_audio(self):
+        # Simulates a junction/symlink where store.root is unresolved while extract_audio returns resolved paths.
+        sub = self.store.root / "alias_sub"
+        sub.mkdir(exist_ok=True)
+        original_root = self.store.root
+        self.store.root = sub / ".."
+        try:
+            self.adapter.prepare_source(self.sid)
+            tracks = self.adapter.release(self.sid)["tracks"]
+            self.assertEqual(len(tracks), 1)
+            self.assertIn("Artist - Tune", tracks[0]["name"])
+        finally:
+            self.store.root = original_root
+
+    def test_extract_audio_ignores_macos_appledouble_entries(self):
+        archive = self.store.root / "macos-pack.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("Pack/Artist - Real Track (Extended Mix).wav", b"real audio")
+            zf.writestr("Pack/._Artist - Real Track (Extended Mix).wav", b"\x00\x05\x16\x07appledouble")
+            zf.writestr("__MACOSX/Pack/._Artist - Real Track (Extended Mix).wav", b"\x00\x05\x16\x07appledouble")
+        extracted = dbp.extract_audio(archive, self.store.root / "out")
+        self.assertEqual([p.name for p in extracted], ["Artist - Real Track (Extended Mix).wav"])

@@ -1,6 +1,6 @@
 import unittest
 
-from labelengine import link_params, page_keys, parse_release, store_label
+from labelengine import link_params, page_keys, parse_release, parse_share, share_link, store_label
 
 LINK = ("https://label-engine.com/promo.php?label_id=80807&release_id=774637&recipient_id=9&blast_id=5"
         "&check=" + "a" * 64 + "&echeck=" + "b" * 64)
@@ -51,6 +51,44 @@ class LabelEngineTests(unittest.TestCase):
 
     def test_feedback_already_given_is_not_gated(self):
         self.assertFalse(parse_release(dict(DATA, FEEDBACK_GIVEN=1), PAGE, link_params(LINK))["gated"])
+
+
+SHARE = ("https://label-engine.com/sites_share.php?user_id=1&manager_id=0&share_id=5&release_id=900001&check=" + "c" * 64)
+SHARE_PAGE = ("<div ng-init=\"sitesShare('100001','0','1','1','1')\"></div>"
+              "<button ng-click=\"downloadShare('','mp3','900001','3','" + "d" * 64 + "')\">Download Zip</button>"
+              '<md-wavesurfer-source url="stream.php?track_id=1" duration="361" trackid="1" '
+              'title="Example Artist - Example Song (Extended Mix)" downloadkey="x"></md-wavesurfer-source>'
+              '<md-wavesurfer-source url="stream.php?track_id=2" duration="265" trackid="2" '
+              'title="Example Artist - Example Song (Original Mix)" downloadkey="y"></md-wavesurfer-source>')
+SHARE_DATA = {"RELEASE_ID": 900001, "LABEL_ID": 20001, "NAME": "Example Label", "WAV_DOWNLOAD": 1,
+              "release": {"ARTIST": "Example Artist", "TITLE": "Example Song"}}
+
+
+class LabelEngineShareTests(unittest.TestCase):
+    def test_share_links(self):
+        self.assertEqual(share_link("https://label-engine.com/s/ExampleToken1234567890"), {"short": "/s/ExampleToken1234567890"})
+        self.assertEqual(share_link(SHARE)["share_id"], "5")
+        self.assertIsNone(share_link(SHARE.replace("&check=" + "c" * 64, "")))
+        self.assertIsNone(share_link("https://evil.example/s/abc"))
+        self.assertIsNone(link_params("https://label-engine.com/s/abc"))
+
+    def test_share_release_is_ungated_with_lossless_zip(self):
+        release = parse_share(SHARE_DATA, SHARE_PAGE, share_link(SHARE))
+        self.assertFalse(release["gated"])
+        self.assertEqual(release["label"], "Example Label")
+        self.assertEqual(release["share"], {"share_id": "5", "guest_id": "100001", "file_id": "900001",
+                                            "file_type": "3", "check": "d" * 64})
+        first = release["tracks"][0]
+        self.assertEqual((first["artist"], first["title"], first["duration"]), ("Example Artist", "Example Song (Extended Mix)", 361.0))
+        self.assertEqual([f["type"] for f in first["files"]], ["wav", "mp3"])
+        self.assertEqual(first["files"][0]["track_name"], "Example Artist - Example Song (Extended Mix)")
+
+    def test_share_without_wav_or_approval(self):
+        self.assertEqual([f["type"] for f in parse_share(dict(SHARE_DATA, WAV_DOWNLOAD=0), SHARE_PAGE, share_link(SHARE))
+                          ["tracks"][0]["files"]], ["mp3"])
+        with self.assertRaises(RuntimeError):
+            parse_share(SHARE_DATA, SHARE_PAGE.replace("'100001','0','1'", "'100001','0','0'"),
+                        share_link(SHARE))
 
 
 if __name__ == "__main__":

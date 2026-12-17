@@ -95,14 +95,18 @@ raises ContractReview before any request.
 
 Feedback is required when `feedback_required_fields` is nonzero and
 `access.has_left_feedback` is false. Contract, read from the recipient bundle
-(fatdrop-7.102.0) on 2026-11-26: POST `<feedback url>?k=<promo key>` with JSON
-`{comment, favourite: track id or null, rating: 1-5 stars}` and the session cookies.
+(fatdrop-7.102.0) on 2026-11-26 and rechecked 2026-12-17: POST `<feedback url>?k=<promo key>`
+with JSON `{comment, favourite: track id or null, rating: 1-5 stars}` (plus `name`
+when bit 8 is required) and the session cookies.
 Mailed `/e/` links post to `promo.fatdrop.co.uk/recipient/feedback`, campaign links
 to `promos.fatdrop.co.uk/feedback`. `feedback_required_fields` bits: rating 1,
-comment 2, favourite 4, name 8, public-link email 16 and name 32. Name is taken
-from the signed-in recipient, so it needs no field. `unlock` refuses locally,
-sending nothing, when public-link fields or unknown bits are asked for, or name is
-required without a recipient name. The rating is the shared 7-9 out of 10, halved
+comment 2, favourite 4, name 8, public-link email 16 and name 32. FATdrop's own
+`fix_required_fields` strips public-link bits (16 and 32) whenever `public_link`
+is false; `parse_release` and `unlock` apply the same mask so private recipient
+links carrying bit 32 beside bit 8 (40) are not falsely blocked. Campaign snapshots
+requiring bit 8 lazily read `recipient/boot`'s `name` from `promos.fatdrop.co.uk/`.
+`unlock` refuses locally, sending nothing, when unknown bits (>= 64) are asked for,
+or name is required without a recipient name. The rating is the shared 7-9 out of 10, halved
 to stars. Wording is persisted first, 401/403 leaves it retryable, any other
 non-200 answer blocks automatic retries.
 

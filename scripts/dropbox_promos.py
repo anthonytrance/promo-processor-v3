@@ -77,6 +77,8 @@ def extract_audio(archive, destination):
                 raise RuntimeError("Unsafe promo archive member path")
             if stat.S_ISLNK(getattr(member, "external_attr", 0) >> 16) or (hasattr(member, "is_symlink") and member.is_symlink()):
                 raise RuntimeError("Links are not permitted in promo archives")
+            if any(p == "__MACOSX" for p in relative.parts) or relative.name.startswith("._"):
+                continue
             if relative.suffix.lower() not in AUDIO_SUFFIXES:
                 continue
             target = destination.joinpath(*relative.parts).resolve()
@@ -233,7 +235,7 @@ class DropboxPromos:
     def _prepare_archive_source(self, source_id, require_audio):
         inventory = self.snapshot(source_id)
         packs = [f for f in inventory["files"] if Path(f["name"]).suffix.lower() in {".zip", ".rar"}]
-        folder = self.store.root / "dropbox-packs" / source_id
+        folder = (self.store.root / "dropbox-packs" / source_id).resolve()
         manifest = folder / "inventory.json"
         fingerprint = self.archive_fingerprint(inventory)
         if manifest.exists():
@@ -271,10 +273,11 @@ class DropboxPromos:
                                  note="Original archive transfer is needed to inspect the mixes inside")
                 self.store.sync_logs()
                 self._download_entry(source_id, pack, archive)
-            for path in extract_audio(archive, folder / pack_id):
+            pack_dir = (folder / pack_id).resolve()
+            for path in extract_audio(archive, pack_dir):
                 files.append({"name": path.name, "local_path": str(path), "size": path.stat().st_size,
                               "original_tags": read_existing_tags(str(path)),
-                              "id": pack["id"] + ":" + path.relative_to(folder / pack_id).as_posix()})
+                              "id": pack["id"] + ":" + path.relative_to(pack_dir).as_posix()})
         from promo_automation import atomic_text
         atomic_text(manifest, json.dumps({"archive_fingerprint": fingerprint, "files": files}, ensure_ascii=False, indent=2))
         if not hasattr(self, "_prepared_archives"):

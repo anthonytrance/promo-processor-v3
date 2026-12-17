@@ -258,68 +258,79 @@ class Store:
     def __init__(self, root=STATE):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.root / "inventory.sqlite3", timeout=30)
+        self.db = sqlite3.connect(self.root / "inventory.sqlite3", timeout=60, isolation_level="IMMEDIATE")
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
+        # 2026-11-30: set busy_timeout before any write pragma, and skip WAL/DDL writes when the schema is already
+        # current so parallel coordinator lanes never collide with sqlite3.OperationalError: database is locked.
+        self.db.execute("PRAGMA busy_timeout=60000")
+        mode = self.db.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.executescript("""
-        CREATE TABLE IF NOT EXISTS sources(
-          id TEXT PRIMARY KEY, platform TEXT NOT NULL, remote_id TEXT,
-          subject TEXT NOT NULL, url_protected BLOB, metadata TEXT NOT NULL DEFAULT '{}',
-          discovered_at TEXT NOT NULL);
-        CREATE UNIQUE INDEX IF NOT EXISTS remote_source ON sources(platform,remote_id)
-          WHERE remote_id IS NOT NULL;
-        CREATE TABLE IF NOT EXISTS messages(
-          mailbox TEXT, folder TEXT, uidvalidity TEXT, uid TEXT,
-          message_id TEXT, subject TEXT, received TEXT, source_id TEXT REFERENCES sources(id),
-          PRIMARY KEY(mailbox,folder,uidvalidity,uid,source_id));
-        CREATE TABLE IF NOT EXISTS events(
-          sequence INTEGER PRIMARY KEY AUTOINCREMENT, utc TEXT NOT NULL,
-          source_id TEXT REFERENCES sources(id), action TEXT NOT NULL,
-          status TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}');
-        CREATE TABLE IF NOT EXISTS library(
-          path TEXT PRIMARY KEY, remote_id TEXT, revision TEXT, bytes INTEGER,
-          content_hash TEXT, name_key TEXT, indexed_at TEXT);
-        CREATE TABLE IF NOT EXISTS assets(
-          asset_key TEXT PRIMARY KEY, source_id TEXT REFERENCES sources(id),
-          title TEXT, format TEXT, stage TEXT NOT NULL, local_path TEXT,
-          raw_sha256 TEXT, dropbox_path TEXT, content_hash TEXT,
-          metadata TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS claims(
-          asset_key TEXT PRIMARY KEY REFERENCES assets(asset_key), owner TEXT, acquired_at TEXT);
-        CREATE TABLE IF NOT EXISTS feedback(
-          source_id TEXT PRIMARY KEY REFERENCES sources(id), rating INTEGER NOT NULL, comment TEXT NOT NULL,
-          supporting INTEGER NOT NULL, status TEXT NOT NULL, chosen_at TEXT NOT NULL, submitted_at TEXT);
-        CREATE TABLE IF NOT EXISTS log_checkpoint(
-          singleton INTEGER PRIMARY KEY CHECK(singleton=1), published_sequence INTEGER NOT NULL,
-          summary_at REAL NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS log_files(name TEXT PRIMARY KEY, content_hash TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS timings(
-          utc TEXT NOT NULL, operation TEXT NOT NULL, source_id TEXT, seconds REAL NOT NULL, bytes INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS passes(started TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS replacements(
-          asset_key TEXT PRIMARY KEY REFERENCES assets(asset_key), old_path TEXT NOT NULL, old_hash TEXT,
-          created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS library_cursor(
-          singleton INTEGER PRIMARY KEY CHECK(singleton=1), cursor TEXT NOT NULL, listed_at REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS library_keys(path TEXT PRIMARY KEY, version TEXT NOT NULL, data TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS library_lengths(content_hash TEXT PRIMARY KEY, seconds REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS library_extra_cursors(root TEXT PRIMARY KEY, cursor TEXT NOT NULL, listed_at REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS mail_scans(
-          folder TEXT, uidvalidity TEXT, uid TEXT, version TEXT NOT NULL, data TEXT NOT NULL,
-          PRIMARY KEY(folder,uidvalidity,uid));
-        -- Per-source lookups ran as full table scans: every planned release read all events and all messages.
-        CREATE INDEX IF NOT EXISTS messages_source ON messages(source_id);
-        CREATE INDEX IF NOT EXISTS messages_message_id ON messages(message_id);
-        CREATE INDEX IF NOT EXISTS events_source ON events(source_id,action,status);
-        CREATE INDEX IF NOT EXISTS events_action ON events(action,status);
-        CREATE INDEX IF NOT EXISTS assets_source ON assets(source_id);
-        """)
+        existing = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','index')")}
+        required = {"sources", "remote_source", "messages", "events", "library", "assets", "claims", "feedback",
+                    "log_checkpoint", "log_files", "timings", "passes", "replacements", "library_cursor",
+                    "library_keys", "library_lengths", "library_extra_cursors", "mail_scans",
+                    "messages_source", "messages_message_id", "events_source", "events_action", "assets_source"}
+        if not required <= existing:
+            self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS sources(
+              id TEXT PRIMARY KEY, platform TEXT NOT NULL, remote_id TEXT,
+              subject TEXT NOT NULL, url_protected BLOB, metadata TEXT NOT NULL DEFAULT '{}',
+              discovered_at TEXT NOT NULL);
+            CREATE UNIQUE INDEX IF NOT EXISTS remote_source ON sources(platform,remote_id)
+              WHERE remote_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS messages(
+              mailbox TEXT, folder TEXT, uidvalidity TEXT, uid TEXT,
+              message_id TEXT, subject TEXT, received TEXT, source_id TEXT REFERENCES sources(id),
+              PRIMARY KEY(mailbox,folder,uidvalidity,uid,source_id));
+            CREATE TABLE IF NOT EXISTS events(
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT, utc TEXT NOT NULL,
+              source_id TEXT REFERENCES sources(id), action TEXT NOT NULL,
+              status TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS library(
+              path TEXT PRIMARY KEY, remote_id TEXT, revision TEXT, bytes INTEGER,
+              content_hash TEXT, name_key TEXT, indexed_at TEXT);
+            CREATE TABLE IF NOT EXISTS assets(
+              asset_key TEXT PRIMARY KEY, source_id TEXT REFERENCES sources(id),
+              title TEXT, format TEXT, stage TEXT NOT NULL, local_path TEXT,
+              raw_sha256 TEXT, dropbox_path TEXT, content_hash TEXT,
+              metadata TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS claims(
+              asset_key TEXT PRIMARY KEY REFERENCES assets(asset_key), owner TEXT, acquired_at TEXT);
+            CREATE TABLE IF NOT EXISTS feedback(
+              source_id TEXT PRIMARY KEY REFERENCES sources(id), rating INTEGER NOT NULL, comment TEXT NOT NULL,
+              supporting INTEGER NOT NULL, status TEXT NOT NULL, chosen_at TEXT NOT NULL, submitted_at TEXT);
+            CREATE TABLE IF NOT EXISTS log_checkpoint(
+              singleton INTEGER PRIMARY KEY CHECK(singleton=1), published_sequence INTEGER NOT NULL,
+              summary_at REAL NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS log_files(name TEXT PRIMARY KEY, content_hash TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS timings(
+              utc TEXT NOT NULL, operation TEXT NOT NULL, source_id TEXT, seconds REAL NOT NULL, bytes INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS passes(started TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS replacements(
+              asset_key TEXT PRIMARY KEY REFERENCES assets(asset_key), old_path TEXT NOT NULL, old_hash TEXT,
+              created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS library_cursor(
+              singleton INTEGER PRIMARY KEY CHECK(singleton=1), cursor TEXT NOT NULL, listed_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS library_keys(path TEXT PRIMARY KEY, version TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS library_lengths(content_hash TEXT PRIMARY KEY, seconds REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS library_extra_cursors(root TEXT PRIMARY KEY, cursor TEXT NOT NULL, listed_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS mail_scans(
+              folder TEXT, uidvalidity TEXT, uid TEXT, version TEXT NOT NULL, data TEXT NOT NULL,
+              PRIMARY KEY(folder,uidvalidity,uid));
+            -- Per-source lookups ran as full table scans: every planned release read all events and all messages.
+            CREATE INDEX IF NOT EXISTS messages_source ON messages(source_id);
+            CREATE INDEX IF NOT EXISTS messages_message_id ON messages(message_id);
+            CREATE INDEX IF NOT EXISTS events_source ON events(source_id,action,status);
+            CREATE INDEX IF NOT EXISTS events_action ON events(action,status);
+            CREATE INDEX IF NOT EXISTS assets_source ON assets(source_id);
+            """)
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(log_checkpoint)")}
         if "events_at" not in columns:
             self.db.execute("ALTER TABLE log_checkpoint ADD COLUMN events_at REAL NOT NULL DEFAULT 0")
-        self.db.commit()
+            self.db.commit()
 
     def event(self, source_id, action, status, **details):
         self.db.execute("INSERT INTO events(utc,source_id,action,status,details) VALUES(?,?,?,?,?)",

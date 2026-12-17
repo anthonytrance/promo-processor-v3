@@ -926,6 +926,8 @@ def collect_release(store, adapter, source_id, library, dry_run=False, allow_gat
                 seen = json.loads(row["metadata"] or "{}").get("label")
                 reason = seen and excluded({**track, "label": seen}, release, rules)
                 if not reason and not dry_run:
+                    with store.db:
+                        store.db.execute("DELETE FROM claims WHERE asset_key=?", (row["asset_key"],))
                     store.asset_update(row["asset_key"], "planned")
         if reason:
             # Out of style: never downloaded, processed or given feedback.

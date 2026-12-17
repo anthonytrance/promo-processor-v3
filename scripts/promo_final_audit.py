@@ -60,7 +60,8 @@ def filename_and_tag_issues(name, local):
         issues.append("Required artist, title or label metadata is unresolved")
     audio = MutagenFile(str(local))
     if audio is not None and audio.tags:
-        for key in audio.tags:
+        # 2026-11-30: FLAC (Vorbis) tags iterate as (key, value) pairs, not keys; keys() works for every format.
+        for key in audio.tags.keys():
             text = str(audio.tags[key])
             if str(key) in {"TXXX:ENCODER", "TXXX:HANDLER_NAME"}:
                 issues.append("Residual encoder/handler junk tag")

@@ -174,7 +174,7 @@ class PromoBox:
         """Choose actual account releases by catalogue offer date, never digest/footer URLs."""
         from promo_mail import newest_offer_age
         today, chosen = datetime.now(timezone.utc), []
-        for row in self.store.db.execute("SELECT id,remote_id,metadata FROM sources WHERE platform='promobox'"):
+        for row in self.store.db.execute("SELECT id,remote_id,metadata FROM sources WHERE platform='promobox'").fetchall():
             if not row["remote_id"] or not row["remote_id"].isdecimal():
                 continue
             metadata = json.loads(row["metadata"])

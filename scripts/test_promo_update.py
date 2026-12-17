@@ -327,6 +327,48 @@ class CoordinatorTests(unittest.TestCase):
             with upload_slot(Path(root), slots=2) as again:
                 self.assertEqual(again, 0)
 
+    def test_summary_makes_loud_noise_on_stuck_claims_feedback_blocks_and_empty_releases(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = Path(root)
+            store = Store(root)
+            try:
+                sid = store.add_source("ampsuite", "Stuck Promo", "https://example.ampsuite.com/p/1")
+                store.db.execute("INSERT INTO feedback VALUES(?, 8, 'Thanks', 0, 'submitting', '2026-11-30', NULL)", (sid,))
+                store.db.execute("INSERT INTO assets VALUES('mix:a|b', ?, 'Artist - Track', 'wav', 'claimed', NULL, NULL, NULL, NULL, ?, '2026-11-30')",
+                                 (sid, json.dumps({"error": "RuntimeError: timeout"})))
+                store.db.commit()
+                (run / "beatrolo-discover.log").write_text("line1\nRuntimeError: db busy\n", encoding="utf-8")
+                write(run / "run.json", {
+                    "started": "2026-11-30T00:00:00+00:00", "destination": "/Music/Latest",
+                    "phases": [{"phase": "discover", "platform": "beatrolo", "state": "failed", "exit_code": 1}],
+                })
+                write(run / "ampsuite-plan.json", {
+                    "platform": "ampsuite", "catalogue_error": "LoginRequired: session expired",
+                    "releases": [
+                        {"source_id": sid, "release": "Stuck Promo", "state": "nothing_to_collect",
+                         "result": {"tracks": [{"track": "Artist - Track", "action": "uncertain",
+                                                "reason": "previous attempt stopped at claimed"}]}},
+                        {"source_id": "empty1", "release": "Empty Promo", "state": "nothing_to_collect",
+                         "result": {"tracks": [{"track": "Artist - Missing", "action": "unavailable",
+                                                "reason": "no downloadable audio offered"}]}},
+                        {"source_id": "blk1", "release": "Blocked Promo", "state": "access_blocked",
+                         "reason": "HTTP 307 session required"},
+                    ],
+                })
+                with mock.patch.object(update, "STATE", run):
+                    result = update.summary(store, run, ("ampsuite", "beatrolo"))
+                text = result["text"]
+                self.assertTrue(text.startswith("ATTENTION - ISSUES NEEDING ACTION:"))
+                self.assertIn("PHASE FAILURES: beatrolo discover (RuntimeError: db busy)", text)
+                self.assertIn("LOGIN / CATALOGUE FAILURES: ampsuite: LoginRequired: session expired", text)
+                self.assertIn("FEEDBACK FORM ERRORS (stuck/rejected): ampsuite: Stuck Promo (submitting)", text)
+                self.assertIn("STUCK / UNCERTAIN TRACKS THIS RUN (1): ampsuite: Artist - Track", text)
+                self.assertIn("RELEASES WITH NO DOWNLOADABLE FILES (1): ampsuite: Empty Promo", text)
+                self.assertIn("UNRESOLVED CLAIMED ASSETS IN DB (1): ampsuite: Artist - Track", text)
+                self.assertIn("BLOCKED PROMOS (1): ampsuite: Blocked Promo (access_blocked: HTTP 307 session required)", text)
+            finally:
+                store.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

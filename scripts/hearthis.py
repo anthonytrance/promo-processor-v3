@@ -222,7 +222,7 @@ class HearThis:
     def campaigns(self, max_age_days=30):
         """One source per campaign id: the newest mail's link. Reminders resend the same campaign."""
         best = {}
-        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform='hearthis' ORDER BY discovered_at,id"):
+        for (sid,) in self.store.db.execute("SELECT id FROM sources WHERE platform='hearthis' ORDER BY discovered_at,id").fetchall():
             target = campaign_link(self.store.source_url(sid))
             age = newest_offer_age(self.store, sid)
             if target is None or age is None or age > max_age_days:
